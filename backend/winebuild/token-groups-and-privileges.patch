@@ -1,0 +1,120 @@
+diff -ru a/dlls/advapi32/tests/security.c b/dlls/advapi32/tests/security.c
+--- a/dlls/advapi32/tests/security.c	2026-12-01 17:02:39.035797996 +0200
++++ b/dlls/advapi32/tests/security.c	2026-12-01 17:02:39.048816528 +0200
+@@ -1807,6 +1807,40 @@
+     HeapFree(GetProcessHeap(), 0, Groups);
+     ok(!IsTokenRestricted(Token), "process token is restricted\n");
+ 
++    /* groups and privileges: the user's SID first, then the groups; the token's privileges */
++    {
++        TOKEN_GROUPS_AND_PRIVILEGES *all;
++        DWORD group_count, privilege_count;
++        DWORD buffer[1024];
++
++        ret = GetTokenInformation(Token, TokenGroups, buffer, sizeof(buffer), &Size);
++        ok(ret, "GetTokenInformation(TokenGroups) failed with error %ld\n", GetLastError());
++        group_count = ((TOKEN_GROUPS *)buffer)->GroupCount;
++        ret = GetTokenInformation(Token, TokenPrivileges, buffer, sizeof(buffer), &Size);
++        ok(ret, "GetTokenInformation(TokenPrivileges) failed with error %ld\n", GetLastError());
++        privilege_count = ((TOKEN_PRIVILEGES *)buffer)->PrivilegeCount;
++        ret = GetTokenInformation(Token, TokenUser, buffer, sizeof(buffer), &Size);
++        ok(ret, "GetTokenInformation(TokenUser) failed with error %ld\n", GetLastError());
++
++        SetLastError(0xdeadbeef);
++        Size = 0;
++        ret = GetTokenInformation(Token, TokenGroupsAndPrivileges, NULL, 0, &Size);
++        ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
++           "GetTokenInformation(TokenGroupsAndPrivileges) returned %d, error %ld\n", ret, GetLastError());
++        all = HeapAlloc(GetProcessHeap(), 0, Size);
++        ret = GetTokenInformation(Token, TokenGroupsAndPrivileges, all, Size, &Size);
++        ok(ret, "GetTokenInformation(TokenGroupsAndPrivileges) failed with error %ld\n", GetLastError());
++        if (ret)
++        {
++            ok(all->SidCount == group_count + 1, "got %lu SIDs, expected %lu\n", all->SidCount, group_count + 1);
++            ok(EqualSid(all->Sids[0].Sid, ((TOKEN_USER *)buffer)->User.Sid), "first SID is not the user's\n");
++            ok(!all->RestrictedSidCount, "got %lu restricted SIDs\n", all->RestrictedSidCount);
++            ok(all->PrivilegeCount == privilege_count, "got %lu privileges, expected %lu\n",
++               all->PrivilegeCount, privilege_count);
++        }
++        HeapFree(GetProcessHeap(), 0, all);
++    }
++
+     /* groups */
+     /* insufficient buffer length */
+     SetLastError(0xdeadbeef);
+diff -ru a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+--- a/dlls/ntdll/unix/security.c	2026-12-01 17:02:39.034165285 +0200
++++ b/dlls/ntdll/unix/security.c	2026-12-01 17:02:39.047908178 +0200
+@@ -657,6 +657,72 @@
+             break;
+         }
+ 
++    case TokenGroupsAndPrivileges:
++    {
++        /* Built from the user, group, privilege and statistics queries; the user's SID comes first, as on
++         * Windows. SQL Server reads this from a client's impersonation token to find its login. */
++        TOKEN_GROUPS_AND_PRIVILEGES *result = info;
++        TOKEN_USER *user = NULL;
++        TOKEN_GROUPS *groups = NULL;
++        TOKEN_PRIVILEGES *privileges = NULL;
++        TOKEN_STATISTICS statistics;
++        ULONG user_size = 0, groups_size = 0, privileges_size = 0, sid_count, sids_size, i;
++        char *sid_data;
++
++        NtQueryInformationToken( token, TokenUser, NULL, 0, &user_size );
++        NtQueryInformationToken( token, TokenGroups, NULL, 0, &groups_size );
++        NtQueryInformationToken( token, TokenPrivileges, NULL, 0, &privileges_size );
++        if (!(user = malloc( user_size )) || !(groups = malloc( groups_size )) || !(privileges = malloc( privileges_size )))
++            status = STATUS_NO_MEMORY;
++        if (!status) status = NtQueryInformationToken( token, TokenUser, user, user_size, &user_size );
++        if (!status) status = NtQueryInformationToken( token, TokenGroups, groups, groups_size, &groups_size );
++        if (!status) status = NtQueryInformationToken( token, TokenPrivileges, privileges, privileges_size, &privileges_size );
++        if (!status) status = NtQueryInformationToken( token, TokenStatistics, &statistics, sizeof(statistics), NULL );
++        if (!status)
++        {
++            sid_count = groups->GroupCount + 1;
++            sids_size = sid_count * sizeof(SID_AND_ATTRIBUTES);
++            for (i = 0; i < sid_count; i++)
++            {
++                SID *sid = i ? groups->Groups[i - 1].Sid : user->User.Sid;
++                sids_size += offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
++            }
++            len = sizeof(*result) + sids_size + privileges->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
++            if (retlen) *retlen = len;
++            if (length < len) status = STATUS_BUFFER_TOO_SMALL;
++        }
++        if (!status)
++        {
++            result->SidCount = sid_count;
++            result->SidLength = sids_size;
++            result->Sids = (SID_AND_ATTRIBUTES *)(result + 1);
++            sid_data = (char *)(result->Sids + sid_count);
++            for (i = 0; i < sid_count; i++)
++            {
++                SID_AND_ATTRIBUTES *source = i ? &groups->Groups[i - 1] : &user->User;
++                SID *sid = source->Sid;
++                ULONG sid_size = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
++
++                memcpy( sid_data, sid, sid_size );
++                result->Sids[i].Sid = sid_data;
++                result->Sids[i].Attributes = source->Attributes;
++                sid_data += sid_size;
++            }
++            result->RestrictedSidCount = 0;   /* see TokenRestrictedSids */
++            result->RestrictedSidLength = 0;
++            result->RestrictedSids = NULL;
++            result->PrivilegeCount = privileges->PrivilegeCount;
++            result->PrivilegeLength = privileges->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
++            result->Privileges = (LUID_AND_ATTRIBUTES *)sid_data;   /* SIDs are DWORD multiples: aligned */
++            memcpy( result->Privileges, privileges->Privileges, result->PrivilegeLength );
++            result->AuthenticationId = statistics.AuthenticationId;
++        }
++        free( user );
++        free( groups );
++        free( privileges );
++        break;
++    }
++
+     case TokenRestrictedSids:
+         /* Wine tokens never carry restricting SIDs (NtFilterToken ignores them), so the list is empty.
+          * IsTokenRestricted() depends on this; SqlClient's connection pool calls it for Windows logins. */

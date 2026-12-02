@@ -1,0 +1,376 @@
+Known limitations of the Revit 2027 Wine installer (revit-wine-installer/)
+Updated: 2026-12-01 (Revit 2027.4 installs, signs in, starts, opens projects,
+shows sheets, plans and 3D views, edits, saves, exports PDF and images and prints
+to PostScript, on the portable Wine that the AppImage ships; a fresh install from
+the AppImage and a repair of an installed prefix were both run)
+Progress log: progress.md
+
+1. SOLVED 2026-11-30: opening a project crashed Revit (TextEngine.dll).
+   Revit's TextEngine.dll lays out text through RichEdit's text object model,
+   which Wine 11.23 only stubs; the first failing call left a pointer unset and
+   Revit died with "Fatal error 0xC0000005" while building the first view.
+   Fix: revit-wine-installer/backend/richeditfix/riched20-tom.patch, built into
+   the bundled Wine's riched20.dll, implements what Revit
+   calls, found one by one with WINEDEBUG=+richedit and Revit's journal:
+   ITextDocument New / Get/SetDefaultTabStop, EM_GET/SETLANGOPTIONS,
+   EM_GET/SETTYPOGRAPHYOPTIONS, ITextRange Move/MoveStart/MoveEnd/StartOf/EndOf
+   by paragraph, Move and Expand by line, Expand by paragraph, GetIndex,
+   GetPoint, and ITextPara (list type/level/start/tab, indents, spacing,
+   alignment, line spacing, keep/widow/page-break flags, tabs). The patch adds
+   conformance tests to dlls/riched20/tests/richole.c; Wine's riched20 tests
+   pass with it (richole 0 failures; editor/txtsrv as unpatched Wine, apart from
+   clipboard tests that fail while another program holds the X clipboard).
+   backend/winebuild/build.sh applies the patch when it builds the bundled Wine,
+   the only Wine the installer uses. (Until 2026-12-01 install.sh could also run
+   on the host's Wine and then copied separately built DLLs into system32 as
+   native ones; that mode and those DLLs are removed, and install.sh step 5 puts
+   the runtime's own RichEdit back into prefixes made that way.)
+   Wine build tree used: ~/Claude_Code/wine-build.
+   Found on the way and fixed: opening a second view ended Revit because
+   DesktopMFC.dll imports user32.SetDialogControlDpiChangeBehavior, which Wine
+   does not export; the proxy appkeyfix/mpr.dll now fills that import (and the
+   three other dialog DPI functions).
+   Microsoft's RichEdit (option a) is no longer needed.
+   Still to do: send riched20-tom.patch to Wine (gitlab.winehq.org merge
+   request); that is published under the account holder's name, so it waits
+   for the account holder.
+   Still to do: rebuild the AppImage (./build-appimage.sh); the one built at
+   00:36 predates richeditfix/, the DXVK step and the new mpr.dll.
+
+2. Autodesk sign-in needs the account holder (works).
+   The licensing dialog and Revit's web panels are WebView2 pages. They now
+   render (see revit-wine-installer/docs/). Sign-in was done by a person on
+   2026-11-29: the browser sign-in returned to Revit, which then started as
+   "TRIAL (NON COMMERCIAL)" with the account name in the title bar.
+   They were blank before: Chromium's software renderer (SwiftShader) runs on
+   Vulkan, and Vulkan fails under Wine on a host without a Vulkan driver for
+   its GPU (this host: AMD Radeon, only NVIDIA's Vulkan driver installed).
+   Fix in revit.sh/urlhandler.sh: --disable-software-rasterizer, so Chromium
+   draws on the CPU. Not needed elsewhere: if the host has a working Vulkan
+   driver (Arch: vulkan-radeon for AMD), SwiftShader works as well.
+   The small black element once seen in Revit's title bar is gone: captures of
+   2026-12-01 show the whole title bar (search, account name, trial days, help).
+   The only part that needs a person is typing the Autodesk account's password.
+
+4. SOLVED 2026-11-30: the first install no longer downloads Windows 7 SP1 (1.4 GB).
+   Microsoft's msdelta.dll (needed to unpack Windows PowerShell 5.1 from WMF
+   5.1) now comes from one HTTP range request of 10.7 MB: Windows 7 SP1 x64
+   keeps its servicing stack as a separate cabinet at a fixed offset. SHA-256
+   pinned, cached in ~/.cache/revit-wine-installer/wmf51/, used only by
+   wmfextract.exe (WINEDLLOVERRIDES=msdelta=n), so the prefix gets no
+   global msdelta override. The `winetricks msdelta` verb is gone. Tested in
+   a throwaway prefix: 89 files rebuilt, 0 SHA-256 failures.
+   Not done, on purpose: a native PA30 decoder. wine-staging 11.23's
+   ApplyDeltaB is still unimplemented; 29 of the 122 deltas use msdelta's PE
+   transforms (x86/x64/.NET); the only open decoder (roytam1/msexpand) has no
+   licence; and every Windows 7/10 servicing update since 2011 ships
+   msdelta.dll itself as a delta.
+   ~/.cache/winetricks/win7sp1 (1.4 GB) from older installs can be deleted.
+
+5. SOLVED 2026-12-01: installer caches no longer stay in the prefix.
+   install.sh deletes Autodesk's download and package caches (about 27 GB of a
+   50 GB prefix) after a successful install by default; --keep-cache, or unticking
+   "Delete installer caches afterwards" in the GUI, keeps them so a repair does not
+   download everything again. An existing prefix: re-run
+   ~/.autodesk/launcher/install.sh --prefix ~/.autodesk once.
+
+17. Thin lines and small annotation text in 2D views and sheets are not smoothed.
+   2026-12-02: Revit's "Smooth lines with anti-aliasing" defaulted to "allow per
+   view", and the sample views leave it off, so views were not smoothed at all.
+   install.sh now sets "Use for all views" (Revit.ini [Graphics] Antialiasing=1,
+   AntialiasingOptions=0, in Revit's template and existing users' files, only where
+   missing; backend/tools/revitini.py). With it 3D views are fully smoothed (623
+   colour shades around an edge) and in 2D views fills, thick lines and symbols get
+   smooth edges (blended pixels 0.34 % -> 1.74 % in the El Cabrillo plan).
+   Still hard-edged: 1-pixel lines and small text, which forum reports say Windows
+   smooths. Findings: Revit renders views into an 8-sample target (multisampling
+   works through DXVK: DXVK reports and creates 8-sample R8G8B8A8/R24G8 targets;
+   Vulkan counter layer: 4 eight-sample images, 10 eight-sample pipelines, no
+   resolve calls), creates rasterizer states mostly with MultisampleEnable=0 and
+   never AntialiasedLineEnable, and declares no multisampled texture in any shader.
+   Per-draw Vulkan layer: the plan draws 1212 line batches and 792 fill batches
+   into the 8-sample targets, but the cover sheet draws all 135 batches (25617
+   vertices) single-sampled into single-sampled targets: Revit itself renders sheets
+   without MSAA, so no multisampling setting can smooth them.
+   Done: the bundled runtime now carries vkBasalt 0.3.2.10 (built from source by
+   backend/graphicsbuild/build.sh, called from winebuild/build.sh), and revit.sh
+   turns on its SMAA filter for Revit (ENABLE_VKBASALT=1, XDG_DATA_DIRS so Ubuntu
+   22.04's older Vulkan loader finds it). On the cover sheet the "NOT FOR
+   CONSTRUCTION" stamp went from 6 to 208 colour shades with the staircase edges
+   gone; only the drawing canvas changes (ribbon and panels pixel-identical).
+   Checked: through the shipped launcher after an install.sh repair (cover
+   sheet 208 shades); the layer loads with Ubuntu 22.04's Vulkan loader 1.3.204
+   (build sandbox, lavapipe) and stays out with DISABLE_VKBASALT=1.
+   Needs a person: the Scroll Lock toggle (vkBasalt reads the key from the X
+   keyboard state on each shown frame; simulated keys do not reach that state on
+   the virtual desktop, so it could not be pressed here).
+   Left as is: 1-pixel lines look slightly dimmer after smoothing (any
+   anti-aliasing spreads a 1-pixel line over neighbouring pixels).
+
+Solved on 2026-12-02 (item 18, kept for reference)
+- 18. After opening the Model Browser (the button right of the Revit logo,
+  ID_REVIT_MODEL_BROWSER, a full-window WebView2 page) the whole window flickered:
+  while it was open, redrawing the view painted the drawing over the page; after
+  closing it, every hover or zoom flashed the old page over the view for one frame.
+  Measured on the physical display with a debug add-in (scratch hook/qatclick.cs:
+  posts commands, presses WPF buttons through their automation peers, moves the
+  view, snapshots Wine's window surface) and a window-region capture: 4 to 13 flashes
+  per 12 view moves, 0 after a forced full repaint.
+  Causes, both in Wine:
+  1. wineserver's get_visible_region checked only the window's own WS_VISIBLE, not
+     its ancestors' (its comment says it does). Revit closes the Model Browser by
+     hiding the host window; Chromium's drawing window inside it (another process)
+     stays WS_VISIBLE, so it kept a full visible region and kept painting the page.
+  2. A Vulkan/GL child window (Revit's DXVK view) copies each frame into the
+     top-level window clipped by its GDI visible region, which leaves windows stacked
+     above it uncovered only for WS_CLIPSIBLINGS windows; Revit's view frame and the
+     Model Browser host lack that style. Windows composes swap chains in Z order.
+  Fix: backend/winebuild/child-window-drawing.patch (server: empty region under a
+  hidden or minimized ancestor; win32u client_surface_present: exclude the visible
+  windows stacked above the window and its ancestors) with a user32 conformance test
+  (same process and cross-process host). Checked: the shipped runtime fails both test
+  cases, the patched one passes; Revit sequence (open, redraw, close, 12 moves) gives
+  0 flashes and a correct window. Tried and left out as not needed: refreshing DCs of
+  windows with another process's ancestor in GetDCEx, a fresh DC per wined3d GDI blit.
+  Seen once, not changed: the docked Project Browser on top of the open Model
+  Browser's lower-left corner, when it was a visible window stacked above the page
+  (Windows shows that the same way); in the final run the page covered it.
+
+Solved on 2026-12-01 (item 16, kept for reference)
+- 16. The Project Browser (and Revit's other web panels) flickered while the mouse
+  moved in them: the whole panel jumped up and down by a row and old hover
+  highlights stayed. Measured with a fast region capture: every update alternated
+  between two pictures. Cause: Edge WebView2 presents its software-rendered pages
+  through a two-buffer DXGI swap chain (sequential flip model), draws only the
+  changed rectangle into the next buffer and calls IDXGISwapChain1::Present1 with
+  dirty rectangles; Windows keeps the buffers in sync then, Wine ignored the present
+  parameters and only rotated the buffers. Chromium's switch for that path
+  (--disable-features=UseSwapChainForSoftwareRendering) has no effect in Edge.
+  Fix: backend/winebuild/present1-dirty-rects.patch (dxgi copies the presented frame
+  into the next back buffer after such a present) with a dxgi conformance test that
+  fails on unpatched Wine and passes on both rebuilt runtimes. Checked in Revit on the
+  shipped (portable) runtime, on a virtual desktop: before the fix up to 7 stale
+  highlighted rows per captured frame, after it never more than the one under the
+  mouse.
+
+Solved on 2026-12-01 (item 3, kept for reference; needs a person: a print on paper, editing with the mouse)
+- 3. Editing, saving and printing were unverified (views and 3D worked since
+  2026-11-30: DXVK draws them, Wine's own Direct3D 11 left them white; install.sh
+  step 1 adds dxvk when a Vulkan driver matches the GPU and keeps msedgewebview2.exe
+  on Wine's Direct3D, because DXVK has no CreateSwapChainForComposition).
+  Checked through the Revit API, because Revit under Wine ignores synthetic mouse and
+  keyboard events: tests/revit_checks/ (run_revit_checks.sh PREFIX [PROJECT.rvt])
+  builds an add-in in the prefix that, once a project is open, saves a copy, creates
+  and moves a wall in transactions, saves, re-opens the saved file and finds the wall
+  where it was moved to, exports a sheet and a floor plan to PDF, exports a sheet, a
+  plan and a 3D view as PNG, prints a sheet to a file through the printer driver and
+  closes Revit. All checks pass with Pacific Continental Residence and with Snowdon
+  Towers Architectural (in the test prefix, a copy of ~/.autodesk).
+  Worked at once: editing, saving, re-opening, image export.
+  Fixed, PDF export: it hung (endless loop in TextEngine.dll, 1 GB more memory a
+  minute), and after that the PDF had lines but almost no text. For vector output
+  TextEngine walks each text block by paragraph, line and stretch of identical
+  character formatting with ITextRange::Expand(unit) / Move(unit, 1). Wine's
+  RichEdit expanded the insertion point at the story end back to the last paragraph,
+  and did not know tomCharFormat. Now in backend/richeditfix/riched20-tom.patch, with
+  conformance tests (richole: 0 failures). Result: the Pacific sheet PDF has 1690
+  words in five embedded fonts (before: 14 words), vector lines, one page.
+  Fixed, printing through a printer (PrintManager; Wine turns it into PostScript
+  with wineps.drv and hands it to CUPS): the PostScript had fonts of size 0, which
+  Ghostscript, and so CUPS, refuses (undefinedresult), and narrow text styles
+  (dimensions, room names) overlapped. Revit plays text metafiles recorded in
+  GM_COMPATIBLE mode through rotating and stretching transformations, where Wine
+  scaled only the height of the text, and wineps.drv ignored the font width
+  (LOGFONT.lfWidth) that Revit's width factor sets. New patch
+  backend/winebuild/printed-text-shape.patch (gdi32 metafile playback keeps
+  GM_ADVANCED for such transformations, with a test; wineps stretches the font
+  matrix). The printed file now renders in Ghostscript like the PDF export.
+  Found on the way: revit.sh took any process with "Revit.exe" in its command line,
+  also one of another prefix, as a running Revit and refused to restart its own Wine
+  session; it now looks only at processes of its own prefix (tests/test_backend.sh).
+  Both runtimes and the AppImages were rebuilt with the two patches; the checks then
+  passed again (10 of 10) in ~/.autodesk on the portable runtime.
+  Not checked, needs a person: a print on paper (the job never left the spooler
+  here: print to file; Wine passes PostScript to the host's CUPS printer), and
+  editing with the mouse in Revit's window.
+  Known difference: in the printed file the divider line in elevation markers (a
+  row of stretched underscores) is dashed, in the PDF export it is solid.
+
+Removed on 2026-12-01: the host Wine fallback (kept for reference)
+- install.sh and revit.sh used the host's Wine when no bundled Wine was found, with
+  two of the fixes only (prebuilt RichEdit DLLs; a byte-patched copy of one exact
+  host wineserver build, which did not complete pending listens) and without
+  Steel Connections' database login, PDF export, printing and the service SID
+  lookup. The bundled Wine is now the only Wine used: install.sh, revit.sh,
+  urlhandler.sh and the GUI's host check stop with a message when it is missing
+  or does not start (tests/test_backend.sh, tests/test_gui.sh), and
+  build-appimage.sh refuses to build an AppImage without it. No Wine is needed on
+  the host; the portable AppImage needs glibc 2.35 or newer (item 15).
+  Deleted: backend/wineserverfix/patch_wineserver.py, backend/richeditfix/
+  riched20.dll, msftedit.dll and build.sh (the .patch files stay).
+
+Solved on 2026-12-01 (item 15, kept for reference; open points at the end)
+- 15. The shipped Linux programs only started on very new distributions: built on
+  Arch (C library 2.44), the bundled Wine needed GLIBC_2.43 and the GUI and the two
+  shims GLIBC_2.38, so the AppImage did not start on Debian 12 or Ubuntu 22.04/24.04.
+  Fix: revit-wine-installer/backend/portablebuild/build.sh builds everything again
+  (GUI, shims, Wine runtime with ntlm_auth and gnutls, AppImage) inside an Ubuntu
+  22.04 sandbox, without root: Canonical's Ubuntu Base 22.04.5 archive (SHA-256
+  pinned), unpacked under ~/.cache/revit-wine-installer/portable-sandbox and entered
+  with bubblewrap (the method of Kron4ek/Wine-Builds); apt installs the build
+  packages (fakeroot stands in for the missing second user). Inside, the repository
+  is read-only and its build/ folder is build/portable, so the existing build steps
+  run unchanged and the host-built files stay as they were.
+  Result in revit-wine-installer/build/portable: 274 Linux programs and libraries,
+  none needs more than GLIBC_2.35 / GLIBCXX_3.4.21 (the script checks this at the
+  end and tests/test_backend.sh repeats it); Revit_Wine_Installer-x86_64.AppImage is
+  175 MB (host-built: 158 MB), the runtime 759 MB (598 MB).
+  Same Wine features as the host build (identical config.h, same three configure
+  notices: no OpenCL, OSS, ISDN); the kernel's ntsync header is added to the sandbox.
+  Different: the Windows side is compiled by mingw-w64 gcc 10.3 (Ubuntu 22.04's
+  clang 15 is too old for Wine's hot-patching; the host build uses clang 23).
+  Verified: the runtime, GUI, shims, ntlm_auth login and the AppImage start inside
+  the Ubuntu 22.04 sandbox and on this host; a new prefix initialises and runs 64-
+  and 32-bit programs; Wine conformance tests give the same failing lines as the
+  host-built runtime (pipe 0, process 0, richole 0, editor and security only Wine's
+  own). A full build takes about 20 minutes on 16 cores, a repeat one minute.
+  Checked with Revit on 2026-12-01 in ~/.autodesk on the portable runtime: cover
+  sheet text complete, Snowdon Towers opens (Steel Connections logs in) and exits
+  cleanly, and tests/revit_checks passes all 10 checks (edit, save, re-open, PDF and
+  image export, print to PostScript). The prebuilt backend/*.so shims in the source
+  tree are now the portable-built ones (GLIBC_2.34).
+  Open, needs a person with such a system: the AppImage has not been tried on an
+  installed Debian 12 or Ubuntu 22.04 desktop (their kernel, X server and GPU
+  drivers); the sandbox uses this host's.
+  By design: two optional Wine parts follow the build system's library names:
+  FFmpeg decoding (winedmo) needs FFmpeg 4.4 (libavcodec.so.58, i.e. Ubuntu 22.04;
+  elsewhere Wine uses GStreamer) and packet capture (wpcap) needs libpcap.so.0.8
+  (Debian/Ubuntu's name). Revit uses neither.
+
+Solved on 2026-12-01 (item 10, kept for reference)
+- 10. Sheet text was cut off or missing (titles showed only a thin band, the last
+  line of notes was cut, rotated notes sat below their box). Earlier fixes in
+  riched20-tom.patch: stale font measurements after EM_SETZOOM (squeezed text),
+  line spacing rules 3/4, ITextRange::GetPoint TA_RIGHT/TA_CENTER (wrapping).
+  Root cause of the vertical problem, found by dumping Revit's metafiles and reading
+  how TextEngine.dll consumes them: Revit records each text block from RichEdit
+  into an enhanced metafile and replays the EMR_EXTTEXTOUTW records itself. It
+  places each run's baseline at the record's reference point plus the font's
+  ascent (it never asks for the text alignment), i.e. it expects text recorded
+  from the top of its character cell, as Windows' RichEdit does. Wine's RichEdit
+  drew from the baseline (TA_BASELINE), so every run landed one ascent too low and
+  was clipped by its box. It also takes each line's top and bottom from the
+  rectangle passed with the text, which Wine did not pass.
+  Fix: backend/richeditfix/riched20-cell-top.patch (draw with TA_TOP at
+  baseline - ascent, pass the row rectangle; identical on screen; Wine test
+  test_metafile_text_origin). Built into the bundled Wine.
+  Checked: the Pacific Continental cover sheet shows all titles, notes and the
+  rotated "NOT FOR CONSTRUCTION" inside its box.
+  Also learned: with the bundled Wine, a Wine-built DLL in system32 that still
+  carries the builtin marker is replaced by the runtime's copy, and the marker-less
+  DLLs that earlier installer versions copied there (host Wine fallback, removed)
+  would override the runtime's; install.sh replaces them and removes their overrides.
+
+Solved on 2026-12-01 (item 14, kept for reference)
+- 14. Switching an existing prefix to another Wine hung in Wine's prefix update.
+  Cause (not the services, not a stack overflow): the update's 32-bit step
+  (syswow64 rundll32, Wow64Install) calls DllRegisterServer of the native 32-bit
+  mscoree.dll (.NET 4.8); its shim found no runtime for a legacy (unmanaged) host
+  and waited on a modal "This application could not be started" dialog.
+  winetricks sets OnlyUseLatestCLR=1 to avoid exactly this (Wine bug 41727) but
+  writes the 32-bit copy to HKLM\Software\Wow6432Node\.NETFramework, without
+  "Microsoft\", so only the 64-bit step was covered. The stack overflow seen then
+  is a worker thread of AdskAccessServiceHost.exe at every session start (ntdll
+  printf after Wine's authz stubs; the thread ends, the service keeps running).
+  Fixed in install.sh: the registry settings add OnlyUseLatestCLR for 32-bit
+  programs, and COMPlus_OnlyUseLatestCLR=1 covers the update the first Wine
+  command of that run starts; the same-version update skip is removed.
+  Checked on a copy of ~/.autodesk: the forced update completes (38 s with
+  install.sh's environment, 18 s from a revit.sh-style start), `wine cmd /c ver`
+  answers, 32-bit regsvr32 mscoree.dll shows no dialog, and AdskLicensingService,
+  Autodesk CER Service, Autodesk Access Service Host, FlexNet Licensing Service 64
+  and SQLWriter run, with gosvcfix in services.exe.
+
+Solved on 2026-12-01 (item 13, kept for reference)
+- 13. Steel Connections could not log in to its SQL Server LocalDB database
+  (18452 "untrusted domain", 17806 SSPI failure) and new LocalDB instances failed
+  their first start with 15377. No root or host Samba needed now. Fixed with:
+  Samba's ntlm_auth and gnutls built into the runtime (sambabuild/, cryptobuild/;
+  the wrapper gives client and server a per-prefix password instead of winbind),
+  and four Wine fixes (winebuild/token-restricted-sids.patch, token-groups-and-
+  privileges.patch, service-sid-lookup.patch, wineserverfix/process-vm-thread-
+  id.patch). Checked: Windows logins to SteelConnections2027 and to a newly created
+  instance succeed (NTLM, NOVA\martin); Snowdon Towers opens in Revit and Steel
+  Connections attaches its five databases; Revit exits cleanly.
+
+Solved on 2026-12-01 (item 11, kept for reference)
+- 11. Snowdon Towers (and any project that links a model with Steel Connections)
+  hung while opening: Revit's SQL client (sni.dll) waited for the LocalDB instance
+  SteelConnections2027, which never started. Two Wine server bugs in
+  FSCTL_PIPE_DISCONNECT on a listening pipe: Wine returned STATUS_PIPE_LISTENING
+  (Windows and ReactOS npfs: success, the pipe becomes disconnected) and left the
+  end in its listeners list, so LocalDB's API failed before starting sqlservr.exe
+  ("DisconnectNamedPipe 536") and sqlservr's own probe then found the name taken
+  ("TDSSNIClient ... File exists"). Fix: backend/wineserverfix/named-pipe-
+  disconnect.patch, built into the bundled Wine's wineserver; revit.sh makes sure
+  the prefix's session runs on that server (PREFIX/wine/bin/wineserver). Snowdon
+  Towers Sample Architectural now opens (cover sheet, views) and closes. Tested in
+  Revit. (The byte patch of the host's wineserver that first carried the fix did
+  not complete pending listens; it was removed with the host Wine fallback.)
+  Also found: SQL Server asks Wine for NT SERVICE\SQLWriter, whose service SID Wine
+  cannot name (LookupAccountSid ERROR_NONE_MAPPED); not needed for the fix.
+
+Solved on 2026-12-01 (item 12, kept for reference)
+- 12. Revit hung after its window closed. Root cause, found with a loader-lock
+  probe (winedbg cannot attach: attaching needs the loader lock too): an exiting
+  thread runs TextEngine.dll's DllMain(THREAD_DETACH) under the loader lock;
+  TextEngine frees Direct2D/WIC resources there, and DXVK's d3d11 device teardown
+  waits for DXVK's own threads, which need the loader lock to exit (19 threads
+  stuck in LdrShutdownThread, the main thread queued behind them). Fixing it would
+  need changes in TextEngine or DXVK, and DXVK is needed for views. Workaround in
+  revit.sh: once the journal records [Jrn.CloseRevitMainFrame] (window closed,
+  documents saved or discarded), Revit gets 30 s (REVIT_EXIT_GRACE_SECONDS) to exit,
+  then revit.sh ends Revit.exe and logs it in install-logs/revit-launch.log.
+  Tested by tests/test_backend.sh (fake hanging Revit) and in Revit itself.
+  The crash seen when closing with "wine taskkill" was caused by that command:
+  it sends WM_CLOSE to every top-level window, also WPF's hidden SystemParameters2
+  message window, whose Standard.MessageWindow._Dispose posts a dispatcher
+  callback with the wrong argument count (TargetParameterCountException). Closing
+  the main window, as a user does, never triggers it.
+  Tools: backend/tools/exceptionlog.cs (debug add-in: managed exception stacks,
+  mismatched dispatcher posts).
+
+Solved on 2026-11-30 (items 6 to 9, kept for reference)
+- 9. AppImage rebuilt with appimagetool (installed by the user) at 00:36; it
+  carries the new GUI and the backend as of that time; tests/test_appimage.sh
+  passes and it finds the Autodesk installer next to it.
+- 6. File dialog and clipboard paste: a Browse... button opens an in-window
+  file browser (src/UI/file_browser.cpp: folders and .exe files, keyboard and
+  mouse); Ctrl+V / Shift+Insert paste CLIPBOARD and a middle click pastes
+  PRIMARY (src/UI/clipboard.cpp, UTF8_STRING with STRING fallback). Limit:
+  no INCR transfers (over ~256 KB), far more than any path.
+- 7. Scripted GUI test: tests/test_gui_events.sh with tests/gui_event_sender.cpp
+  clicks "Check host", pastes, browses and picks an .exe, and checks the GUI
+  debug log. XSendEvent instead of XTEST: under XWayland, XTEST clicks go
+  through libei to the real pointer position (OpenJDK bug JDK-8357584).
+- 8. .rvt/.rfa association: backend/revit-mime.xml (application/x-autodesk-revit,
+  application/x-autodesk-revit-family) is registered by install.sh step 5 and
+  revit.desktop lists both types; applied to ~/.autodesk and checked with
+  xdg-mime query.
+
+Solved on 2026-11-29 (kept for reference)
+- Core package rolled back: its post-install action
+  Revit_DictionaryPermissions.exe hosts Windows PowerShell, which Wine lacks.
+  Solved by installing Microsoft's Windows PowerShell 5.1 assemblies into the
+  prefix (install.sh step 1, tools/wmfextract.cs); Autodesk's signed program
+  runs unmodified. A stand-in program was tried first and dropped: Autodesk's
+  installer verifies each action's signature, and that check is left alone.
+- CER service 7.2.5 (Go 1.27, ASLR) would not start: gosvcfix.so now finds the
+  relocated image through /proc/self/maps.
+- msiexec retry failed on property values with spaces: passed as 8.3 names.
+- A deadlocked "AdODIS\V1\Installer.exe --manifest" helper blocked rollback:
+  install.sh kills it after two minutes without CPU use.
+- A finished install was reported as unfinished when Autodesk's Install.log
+  rotated at 10 MB mid-run: odislog.py now follows the rotation.
+- Licensing dialog and other WebView2 pages were blank: SwiftShader needs Vulkan;
+  launchers now pass --disable-software-rasterizer (item 2).

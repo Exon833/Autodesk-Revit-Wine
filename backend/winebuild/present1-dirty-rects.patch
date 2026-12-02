@@ -1,0 +1,154 @@
+diff -ru a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+--- a/dlls/dxgi/swapchain.c	2026-12-01 21:12:26.793985803 +0200
++++ b/dlls/dxgi/swapchain.c	2026-12-01 21:12:26.795245573 +0200
+@@ -797,18 +797,45 @@
+     return DXGI_ERROR_INVALID_CALL;
+ }
+ 
++/* After a partial presentation (dirty rectangles) with the sequential flip model, DXGI keeps the buffers
++ * in sync: the next back buffer holds the frame that was just presented, so the application only has to
++ * draw what changes. wined3d rotates the buffers, which leaves the presented frame in the last one. The
++ * whole frame is copied; Windows copies only the rectangles that differ. */
++static void d3d11_swapchain_copy_presented_frame(struct d3d11_swapchain *swapchain)
++{
++    struct wined3d_swapchain_desc desc;
++    struct wined3d_texture *presented, *next;
++    struct wined3d_device *device;
++
++    wined3d_mutex_lock();
++    wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &desc);
++    if (desc.swap_effect == WINED3D_SWAP_EFFECT_FLIP_SEQUENTIAL && desc.backbuffer_count > 1)
++    {
++        presented = wined3d_swapchain_get_back_buffer(swapchain->wined3d_swapchain, desc.backbuffer_count - 1);
++        next = wined3d_swapchain_get_back_buffer(swapchain->wined3d_swapchain, 0);
++        device = wined3d_swapchain_get_device(swapchain->wined3d_swapchain);
++        wined3d_device_context_copy_resource(wined3d_device_get_immediate_context(device),
++                wined3d_texture_get_resource(next), wined3d_texture_get_resource(presented));
++    }
++    wined3d_mutex_unlock();
++}
++
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_Present1(IDXGISwapChain4 *iface,
+         UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS *present_parameters)
+ {
+     struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
++    HRESULT hr;
+ 
+     TRACE("iface %p, sync_interval %u, flags %#x, present_parameters %p.\n",
+             iface, sync_interval, flags, present_parameters);
+ 
+-    if (present_parameters)
+-        FIXME("Ignored present parameters %p.\n", present_parameters);
++    if (present_parameters && (present_parameters->pScrollRect || present_parameters->pScrollOffset))
++        FIXME("Ignored scroll rectangle and offset.\n");
+ 
+-    return d3d11_swapchain_present(swapchain, sync_interval, flags);
++    hr = d3d11_swapchain_present(swapchain, sync_interval, flags);
++    if (hr == S_OK && !(flags & DXGI_PRESENT_TEST) && present_parameters && present_parameters->DirtyRectsCount)
++        d3d11_swapchain_copy_presented_frame(swapchain);
++    return hr;
+ }
+ 
+ static BOOL STDMETHODCALLTYPE d3d11_swapchain_IsTemporaryMonoSupported(IDXGISwapChain4 *iface)
+diff -ru a/dlls/dxgi/tests/dxgi.c b/dlls/dxgi/tests/dxgi.c
+--- a/dlls/dxgi/tests/dxgi.c	2026-12-01 21:12:26.796796394 +0200
++++ b/dlls/dxgi/tests/dxgi.c	2026-12-01 21:12:26.813807717 +0200
+@@ -5637,6 +5637,90 @@
+     ok(refcount == !is_d3d12, "Got unexpected refcount %lu.\n", refcount);
+ }
+ 
++/* Present1() with dirty rectangles on a sequential flip model swapchain: the next back buffer holds the
++ * frame that was just presented, so an application only draws what changed (Chromium's software
++ * output through a swapchain depends on it). */
++static void test_swapchain_present1_dirty_rects(IUnknown *device, BOOL is_d3d12)
++{
++    static const float red[] = {1.0f, 0.0f, 0.0f, 1.0f};
++    DXGI_PRESENT_PARAMETERS present_parameters = {0};
++    D3D10_TEXTURE2D_DESC texture_desc;
++    DXGI_SWAP_CHAIN_DESC swapchain_desc;
++    ID3D10Texture2D *backbuffer, *staging;
++    ID3D10RenderTargetView *rtv;
++    D3D10_MAPPED_TEXTURE2D mapped;
++    IDXGISwapChain1 *swapchain1;
++    ID3D10Device *d3d10_device;
++    IDXGISwapChain *swapchain;
++    IDXGIFactory *factory;
++    RECT rect;
++    HRESULT hr;
++
++    if (is_d3d12)
++        return;
++
++    get_factory(device, is_d3d12, &factory);
++    memset(&swapchain_desc, 0, sizeof(swapchain_desc));
++    swapchain_desc.BufferDesc.Width = 64;
++    swapchain_desc.BufferDesc.Height = 64;
++    swapchain_desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    swapchain_desc.SampleDesc.Count = 1;
++    swapchain_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++    swapchain_desc.BufferCount = 2;
++    swapchain_desc.OutputWindow = create_window();
++    swapchain_desc.Windowed = TRUE;
++    swapchain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
++    hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &swapchain);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
++    if (FAILED(hr))
++    {
++        skip("IDXGISwapChain1 is not supported.\n");
++        goto done;
++    }
++    hr = IUnknown_QueryInterface(device, &IID_ID3D10Device, (void **)&d3d10_device);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    /* Draw a red frame and present it as changed. */
++    hr = IDXGISwapChain1_GetBuffer(swapchain1, 0, &IID_ID3D10Texture2D, (void **)&backbuffer);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID3D10Device_CreateRenderTargetView(d3d10_device, (ID3D10Resource *)backbuffer, NULL, &rtv);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D10Device_ClearRenderTargetView(d3d10_device, rtv, red);
++    ID3D10RenderTargetView_Release(rtv);
++    ID3D10Texture2D_Release(backbuffer);
++    SetRect(&rect, 0, 0, 64, 64);
++    present_parameters.DirtyRectsCount = 1;
++    present_parameters.pDirtyRects = &rect;
++    hr = IDXGISwapChain1_Present1(swapchain1, 0, 0, &present_parameters);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    /* The new back buffer has that frame, not the swapchain's other, still empty, buffer. */
++    hr = IDXGISwapChain1_GetBuffer(swapchain1, 0, &IID_ID3D10Texture2D, (void **)&backbuffer);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D10Texture2D_GetDesc(backbuffer, &texture_desc);
++    texture_desc.Usage = D3D10_USAGE_STAGING;
++    texture_desc.BindFlags = 0;
++    texture_desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
++    hr = ID3D10Device_CreateTexture2D(d3d10_device, &texture_desc, NULL, &staging);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D10Device_CopyResource(d3d10_device, (ID3D10Resource *)staging, (ID3D10Resource *)backbuffer);
++    hr = ID3D10Texture2D_Map(staging, 0, D3D10_MAP_READ, 0, &mapped);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(*(DWORD *)mapped.pData == 0xff0000ff, "Got back buffer colour %#lx, expected the presented red frame.\n",
++            *(DWORD *)mapped.pData);
++    ID3D10Texture2D_Unmap(staging, 0);
++    ID3D10Texture2D_Release(staging);
++    ID3D10Texture2D_Release(backbuffer);
++
++    ID3D10Device_Release(d3d10_device);
++    IDXGISwapChain1_Release(swapchain1);
++done:
++    IDXGISwapChain_Release(swapchain);
++    DestroyWindow(swapchain_desc.OutputWindow);
++    IDXGIFactory_Release(factory);
++}
++
+ static void test_swapchain_backbuffer_index(IUnknown *device, BOOL is_d3d12)
+ {
+     DXGI_SWAP_CHAIN_DESC swapchain_desc;
+@@ -9133,6 +9217,7 @@
+     run_on_d3d10(test_swapchain_resize);
+     run_on_d3d10(test_swapchain_present);
+     run_on_d3d10(test_swapchain_backbuffer_index);
++    run_on_d3d10(test_swapchain_present1_dirty_rects);
+     run_on_d3d10(test_swapchain_formats);
+     run_on_d3d10(test_output_ownership);
+     run_on_d3d10(test_cursor_clipping);

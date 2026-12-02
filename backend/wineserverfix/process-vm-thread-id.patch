@@ -1,0 +1,104 @@
+diff -ru a/dlls/kernel32/tests/process.c b/dlls/kernel32/tests/process.c
+--- a/dlls/kernel32/tests/process.c	2026-12-01 16:58:02.051000560 +0200
++++ b/dlls/kernel32/tests/process.c	2026-12-01 16:58:16.625859340 +0200
+@@ -5710,6 +5710,38 @@
+     }
+ }
+ 
++static DWORD WINAPI sleep_thread_proc(void *arg)
++{
++    Sleep(30000);
++    return 0;
++}
++
++static void test_ReadProcessMemory_after_main_thread_exit(void)
++{
++    char cmdline[MAX_PATH + 32];
++    STARTUPINFOA startup = { sizeof(startup) };
++    PROCESS_INFORMATION info;
++    SIZE_T read_bytes;
++    DWORD code;
++    BOOL ret;
++
++    sprintf(cmdline, "\"%s\" process exit_main_thread", selfname);
++    ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info);
++    ok(ret, "CreateProcess failed, error %lu\n", GetLastError());
++    if (!ret) return;
++    ok(!WaitForSingleObject(info.hThread, 10000), "main thread did not exit\n");
++    ok(WaitForSingleObject(info.hProcess, 0) == WAIT_TIMEOUT, "process exited with its main thread\n");
++
++    ret = ReadProcessMemory(info.hProcess, test_OpenProcess, &code, sizeof(code), &read_bytes);
++    ok(ret, "ReadProcessMemory failed, error %lu\n", GetLastError());
++    ok(read_bytes == sizeof(code), "read %Iu bytes\n", read_bytes);
++
++    TerminateProcess(info.hProcess, 0);
++    wait_child_process(&info);
++    CloseHandle(info.hProcess);
++    CloseHandle(info.hThread);
++}
++
+ START_TEST(process)
+ {
+     HANDLE job, hproc, h, h2;
+@@ -5746,6 +5778,12 @@
+         {
+             return;
+         }
++        else if (!strcmp(myARGV[2], "exit_main_thread"))
++        {
++            /* the process lives on in another thread after its main thread exits */
++            CloseHandle(CreateThread(NULL, 0, sleep_thread_proc, NULL, 0, NULL));
++            ExitThread(0);
++        }
+         else if (!strcmp(myARGV[2], "nested") && myARGC >= 4)
+         {
+             char                buffer[MAX_PATH + 26];
+@@ -5804,6 +5842,7 @@
+         win_skip("PROCESS_QUERY_LIMITED_INFORMATION is not supported on this platform\n");
+     test_process_info(GetCurrentProcess());
+     test_TerminateProcess();
++    test_ReadProcessMemory_after_main_thread_exit();
+     test_Startup();
+     test_CommandLine();
+     test_Directory();
+diff -ru a/server/ptrace.c b/server/ptrace.c
+--- a/server/ptrace.c	2026-12-01 16:58:02.050079390 +0200
++++ b/server/ptrace.c	2026-12-01 16:58:02.061432922 +0200
+@@ -359,7 +359,9 @@
+     local.iov_len = remote.iov_len = size;
+     local.iov_base = dest;
+     remote.iov_base = (void *)(unsigned long)ptr;
+-    len = process_vm_readv( thread->unix_pid, &local, 1, &remote, 1, 0 );
++    /* a thread id, not the process id: when the main thread has exited (the thread group leader is a
++     * zombie), process_vm_readv() on the process id fails with ESRCH although the other threads run */
++    len = process_vm_readv( get_ptrace_pid( thread ), &local, 1, &remote, 1, 0 );
+     if (len < 0 && (errno == ENOSYS || errno == EPERM))
+     {
+         not_supported = 1;
+@@ -394,7 +396,7 @@
+     local.iov_len = remote.iov_len = size;
+     local.iov_base = (void *)src;
+     remote.iov_base = (void *)(unsigned long)ptr;
+-    len = process_vm_writev( thread->unix_pid, &local, 1, &remote, 1, 0 );
++    len = process_vm_writev( get_ptrace_pid( thread ), &local, 1, &remote, 1, 0 );
+     if (len < 0 && (errno == ENOSYS || errno == EPERM))
+     {
+         not_supported = 1;
+@@ -432,7 +434,7 @@
+             char procmem[24];
+             int fd;
+ 
+-            snprintf( procmem, sizeof(procmem), "/proc/%u/mem", thread->process->unix_pid );
++            snprintf( procmem, sizeof(procmem), "/proc/%u/mem", get_ptrace_pid( thread ) );
+             if ((fd = open( procmem, O_RDONLY )) != -1)
+             {
+                 ssize_t ret = pread( fd, dest, size, ptr );
+@@ -540,7 +542,7 @@
+             char procmem[24];
+             int fd;
+ 
+-            snprintf( procmem, sizeof(procmem), "/proc/%u/mem", thread->process->unix_pid );
++            snprintf( procmem, sizeof(procmem), "/proc/%u/mem", get_ptrace_pid( thread ) );
+             if ((fd = open( procmem, O_WRONLY )) != -1)
+             {
+                 ssize_t r = pwrite( fd, src, size, ptr );

@@ -1,0 +1,201 @@
+diff -ruN a/dlls/gdi32/enhmetafile.c b/dlls/gdi32/enhmetafile.c
+--- a/dlls/gdi32/enhmetafile.c
++++ b/dlls/gdi32/enhmetafile.c
+@@ -777,6 +777,21 @@
+     return handletable->objectHandle[i];
+ }
+ 
++/* Sets the graphics mode a text record was recorded in and returns the previous one.
++ * In GM_COMPATIBLE mode only the height of text follows the transformation. Under a world
++ * transform that rotates, shears or stretches, such text would shrink (to nothing at 90 degrees)
++ * or keep its width while its characters move closer, instead of changing with the rest of the
++ * picture: such a transform keeps GM_ADVANCED. */
++static int set_text_graphics_mode( HDC hdc, DWORD recorded_mode )
++{
++    XFORM xform;
++
++    if (recorded_mode == GM_COMPATIBLE && GetGraphicsMode( hdc ) == GM_ADVANCED && GetWorldTransform( hdc, &xform ) &&
++        (xform.eM12 || xform.eM21 || (xform.eM11 > 0 && xform.eM22 > 0 && xform.eM11 != xform.eM22)))
++        return GM_ADVANCED;
++    return SetGraphicsMode( hdc, recorded_mode );
++}
++
+ /*****************************************************************************
+  *           PlayEnhMetaFileRecord  (GDI32.@)
+  *
+@@ -1231,7 +1246,7 @@
+               pExtTextOutA->emrtext.ptlReference.x, pExtTextOutA->emrtext.ptlReference.y,
+               wine_dbgstr_rect(&rc), pExtTextOutA->emrtext.fOptions);
+ 
+-        old_mode = SetGraphicsMode(hdc, pExtTextOutA->iGraphicsMode);
++        old_mode = set_text_graphics_mode(hdc, pExtTextOutA->iGraphicsMode);
+         /* Reselect the font back into the dc so that the transformation
+            gets updated. */
+         SelectObject(hdc, GetCurrentObject(hdc, OBJ_FONT));
+@@ -1267,7 +1282,7 @@
+               pExtTextOutW->emrtext.ptlReference.x, pExtTextOutW->emrtext.ptlReference.y,
+               wine_dbgstr_rect(&rc), pExtTextOutW->emrtext.fOptions);
+ 
+-        old_mode = SetGraphicsMode(hdc, pExtTextOutW->iGraphicsMode);
++        old_mode = set_text_graphics_mode(hdc, pExtTextOutW->iGraphicsMode);
+         /* Reselect the font back into the dc so that the transformation
+            gets updated. */
+         SelectObject(hdc, GetCurrentObject(hdc, OBJ_FONT));
+@@ -2139,7 +2154,7 @@
+ 	XFORM xform, xformOld;
+ 	int gModeOld;
+ 
+-	gModeOld = SetGraphicsMode(hdc, pPolyTextOutA->iGraphicsMode);
++	gModeOld = set_text_graphics_mode(hdc, pPolyTextOutA->iGraphicsMode);
+ 	GetWorldTransform(hdc, &xformOld);
+ 
+ 	xform.eM11 = pPolyTextOutA->exScale;
+@@ -2180,7 +2195,7 @@
+ 	XFORM xform, xformOld;
+ 	int gModeOld;
+ 
+-	gModeOld = SetGraphicsMode(hdc, pPolyTextOutW->iGraphicsMode);
++	gModeOld = set_text_graphics_mode(hdc, pPolyTextOutW->iGraphicsMode);
+ 	GetWorldTransform(hdc, &xformOld);
+ 
+ 	xform.eM11 = pPolyTextOutW->exScale;
+diff -ruN a/dlls/gdi32/tests/metafile.c b/dlls/gdi32/tests/metafile.c
+--- a/dlls/gdi32/tests/metafile.c
++++ b/dlls/gdi32/tests/metafile.c
+@@ -11442,12 +11442,91 @@
+     DeleteMetaFile(mf);
+ }
+ 
++/* Records a text in GM_COMPATIBLE mode (the default), plays the metafile through a world
++ * transform and returns the rectangle its pixels cover (right < left when nothing was drawn). */
++static RECT get_played_text_ink(const char *text, const XFORM *xform)
++{
++    RECT bitmap_rect = { 0, 0, 200, 200 }, ink = { 200, 200, -1, -1 }, play_rect;
++    HDC screen_dc = GetDC(0), metafile_dc, bitmap_dc;
++    ENHMETAHEADER header;
++    HENHMETAFILE metafile;
++    HBITMAP bitmap;
++    LOGFONTA lf;
++    HFONT font;
++    BOOL ret;
++    int x, y;
++
++    memset(&lf, 0, sizeof(lf));
++    lf.lfHeight = -30;
++    lstrcpyA(lf.lfFaceName, "Tahoma");
++    font = CreateFontIndirectA(&lf);
++
++    metafile_dc = CreateEnhMetaFileA(screen_dc, NULL, NULL, NULL);
++    ok(metafile_dc != 0, "CreateEnhMetaFileA error %ld\n", GetLastError());
++    SelectObject(metafile_dc, font);
++    ret = ExtTextOutA(metafile_dc, 0, 0, 0, NULL, text, strlen(text), NULL);
++    ok(ret, "ExtTextOutA error %ld\n", GetLastError());
++    metafile = CloseEnhMetaFile(metafile_dc);
++    ok(metafile != 0, "CloseEnhMetaFile error %ld\n", GetLastError());
++    GetEnhMetaFileHeader(metafile, sizeof(header), &header);
++    SetRect(&play_rect, header.rclBounds.left, header.rclBounds.top, header.rclBounds.right, header.rclBounds.bottom);
++
++    bitmap_dc = CreateCompatibleDC(screen_dc);
++    bitmap = CreateCompatibleBitmap(screen_dc, bitmap_rect.right, bitmap_rect.bottom);
++    SelectObject(bitmap_dc, bitmap);
++    FillRect(bitmap_dc, &bitmap_rect, GetStockObject(WHITE_BRUSH));
++    SetGraphicsMode(bitmap_dc, GM_ADVANCED);
++    ret = SetWorldTransform(bitmap_dc, xform);
++    ok(ret, "SetWorldTransform error %ld\n", GetLastError());
++    ret = PlayEnhMetaFile(bitmap_dc, metafile, &play_rect);
++    ok(ret, "PlayEnhMetaFile error %ld\n", GetLastError());
++    ModifyWorldTransform(bitmap_dc, NULL, MWT_IDENTITY);
++
++    for (y = 0; y < bitmap_rect.bottom; y++)
++        for (x = 0; x < bitmap_rect.right; x++)
++            if (GetPixel(bitmap_dc, x, y) != RGB(255, 255, 255))
++            {
++                ink.left = min(ink.left, x); ink.right = max(ink.right, x);
++                ink.top = min(ink.top, y); ink.bottom = max(ink.bottom, y);
++            }
++
++    DeleteDC(bitmap_dc);
++    DeleteObject(bitmap);
++    DeleteObject(font);
++    DeleteEnhMetaFile(metafile);
++    ReleaseDC(0, screen_dc);
++    return ink;
++}
++
++/* Text recorded in GM_COMPATIBLE mode changes with the picture when the metafile is played through
++ * a world transform that rotates or stretches: it must not disappear or keep its width. */
++static void test_emf_compatible_text_transformed(void)
++{
++    static const XFORM unchanged = { 1.0f, 0.0f, 0.0f, 1.0f, 20.0f, 20.0f };
++    static const XFORM quarter_turn = { 0.0f, 1.0f, -1.0f, 0.0f, 150.0f, 20.0f };
++    static const XFORM half_width = { 0.5f, 0.0f, 0.0f, 1.0f, 20.0f, 20.0f };
++    RECT ink, narrow_ink;
++
++    ink = get_played_text_ink("IIIIIIIIII", &unchanged);
++    ok(ink.right - ink.left > 2 * (ink.bottom - ink.top), "the text is not a wide line: it covers %s\n", wine_dbgstr_rect(&ink));
++    ink = get_played_text_ink("IIIIIIIIII", &quarter_turn);
++    ok(ink.right >= ink.left, "the turned text was not drawn\n");
++    ok(ink.bottom - ink.top > 2 * (ink.right - ink.left), "the text did not turn: it covers %s\n", wine_dbgstr_rect(&ink));
++
++    ink = get_played_text_ink("W", &unchanged);
++    narrow_ink = get_played_text_ink("W", &half_width);
++    ok(narrow_ink.right >= narrow_ink.left, "the narrowed text was not drawn\n");
++    ok(4 * (narrow_ink.right - narrow_ink.left) < 3 * (ink.right - ink.left), "the letter kept its width: %s, unchanged %s\n",
++       wine_dbgstr_rect(&narrow_ink), wine_dbgstr_rect(&ink));
++}
++
+ START_TEST(metafile)
+ {
+     init_function_pointers();
+ 
+     /* For enhanced metafiles (enhmfdrv) */
+     test_ExtTextOut();
++    test_emf_compatible_text_transformed();
+     test_ExtTextOutScale();
+     test_SaveDC();
+     test_emf_AlphaBlend();
+diff -ruN a/dlls/wineps.drv/download.c b/dlls/wineps.drv/download.c
+--- a/dlls/wineps.drv/download.c
++++ b/dlls/wineps.drv/download.c
+@@ -220,6 +220,21 @@
+     return MulDiv(emsize, height, ascent + descent);
+ }
+ 
++/* Horizontal stretch of a font that was asked for with a width (LOGFONT.lfWidth): that width
++ * over the font's own average character width at this size, as the font engine stretches the
++ * glyphs it measures and draws on screen. */
++static float get_width_scale(HDC hdc, LONG width, UINT ppem)
++{
++    BYTE os2[4]; /* version and xAvgCharWidth */
++    UINT emsize;
++    int natural_width;
++
++    if (!width || !(emsize = get_bbox(hdc, NULL))) return 1.0f;
++    if (GetFontData(hdc, MS_MAKE_TAG('O','S','/','2'), 0, os2, sizeof(os2)) != sizeof(os2)) return 1.0f;
++    natural_width = MulDiv((signed short)GET_BE_WORD(os2 + 2), ppem, emsize);
++    return natural_width > 0 ? (float)abs(width) / natural_width : 1.0f;
++}
++
+ static inline float ps_round(float f)
+ {
+     return (f > 0) ? (f + 0.5) : (f - 0.5);
+@@ -256,6 +271,7 @@
+     DOWNLOAD *pdl;
+     LOGFONTW lf;
+     UINT ppem;
++    float width_scale;
+     XFORM xform;
+ 
+     assert(ctx->font.fontloc == Download);
+@@ -284,8 +300,9 @@
+         xform.eM21 = xform.eM12 = 0;
+     }
+ 
+-    ctx->font.size.xx = ps_round(ppem * xform.eM11);
+-    ctx->font.size.xy = ps_round(ppem * xform.eM12);
++    width_scale = get_width_scale(ctx->hdc, lf.lfWidth, ppem);
++    ctx->font.size.xx = ps_round(ppem * width_scale * xform.eM11);
++    ctx->font.size.xy = ps_round(ppem * width_scale * xform.eM12);
+     ctx->font.size.yx = -ps_round(ppem * xform.eM21);
+     ctx->font.size.yy = -ps_round(ppem * xform.eM22);
+ 

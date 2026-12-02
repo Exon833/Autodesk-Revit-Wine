@@ -1,0 +1,48 @@
+diff -ru a/dlls/advapi32/tests/security.c b/dlls/advapi32/tests/security.c
+--- a/dlls/advapi32/tests/security.c	2026-12-01 16:21:37.429102060 +0200
++++ b/dlls/advapi32/tests/security.c	2026-12-01 16:21:37.442552723 +0200
+@@ -1794,6 +1794,19 @@
+     ret = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &Token);
+     ok(ret, "OpenProcessToken failed with error %ld\n", GetLastError());
+ 
++    /* restricted SIDs: a normal process token has none */
++    SetLastError(0xdeadbeef);
++    Size = 0;
++    ret = GetTokenInformation(Token, TokenRestrictedSids, NULL, 0, &Size);
++    ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
++       "GetTokenInformation(TokenRestrictedSids) returned %d, error %ld\n", ret, GetLastError());
++    Groups = HeapAlloc(GetProcessHeap(), 0, Size);
++    ret = GetTokenInformation(Token, TokenRestrictedSids, Groups, Size, &Size);
++    ok(ret, "GetTokenInformation(TokenRestrictedSids) failed with error %ld\n", GetLastError());
++    ok(!Groups->GroupCount, "got %ld restricted SIDs\n", Groups->GroupCount);
++    HeapFree(GetProcessHeap(), 0, Groups);
++    ok(!IsTokenRestricted(Token), "process token is restricted\n");
++
+     /* groups */
+     /* insufficient buffer length */
+     SetLastError(0xdeadbeef);
+diff -ru a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+--- a/dlls/ntdll/unix/security.c	2026-12-01 16:21:37.428054620 +0200
++++ b/dlls/ntdll/unix/security.c	2026-12-01 16:21:37.441596723 +0200
+@@ -340,7 +340,7 @@
+         sizeof(TOKEN_TYPE),  /* TokenType */
+         sizeof(SECURITY_IMPERSONATION_LEVEL), /* TokenImpersonationLevel */
+         sizeof(TOKEN_STATISTICS), /* TokenStatistics */
+-        0,    /* TokenRestrictedSids */
++        sizeof(TOKEN_GROUPS), /* TokenRestrictedSids */
+         sizeof(DWORD), /* TokenSessionId */
+         0,    /* TokenGroupsAndPrivileges */
+         0,    /* TokenSessionReference */
+@@ -657,6 +657,12 @@
+             break;
+         }
+ 
++    case TokenRestrictedSids:
++        /* Wine tokens never carry restricting SIDs (NtFilterToken ignores them), so the list is empty.
++         * IsTokenRestricted() depends on this; SqlClient's connection pool calls it for Windows logins. */
++        ((TOKEN_GROUPS *)info)->GroupCount = 0;
++        break;
++
+     case TokenLinkedToken:
+         SERVER_START_REQ( create_linked_token )
+         {

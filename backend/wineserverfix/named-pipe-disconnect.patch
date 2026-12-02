@@ -1,0 +1,89 @@
+server: Disconnect a listening named pipe instead of failing with STATUS_PIPE_LISTENING.
+
+On Windows, FSCTL_PIPE_DISCONNECT (DisconnectNamedPipe) on a server end that is
+still listening completes its pending listens with STATUS_PIPE_DISCONNECTED,
+leaves it disconnected (no client can connect until it listens again) and
+succeeds (ReactOS npfs NpSetDisconnectedPipeState does the same). Wine returned
+STATUS_PIPE_LISTENING and kept the end in the listeners list. SQL Server LocalDB
+disconnects its freshly created instance pipe before starting sqlservr.exe, so
+under Wine it failed to start ("DisconnectNamedPipe 536 Pipe listening"), and a
+client probe then connected to the stale end ("TDSSNIClient ... File exists").
+
+Test: dlls/kernel32/tests/pipe.c, test_DisconnectNamedPipe_listening.
+
+--- a/dlls/kernel32/tests/pipe.c
++++ b/dlls/kernel32/tests/pipe.c
+@@ -1539,6 +1539,50 @@ static int test_DisconnectNamedPipe(void
+ 
+     return 0;
+ }
++
++/* DisconnectNamedPipe on a server end that is still listening (no client connected yet) */
++static void test_DisconnectNamedPipe_listening(void)
++{
++    OVERLAPPED overlapped = { 0 };
++    HANDLE server, client;
++    DWORD transferred;
++    BOOL ret;
++
++    /* a new server end: the disconnect succeeds, and no client can connect until it listens again */
++    server = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT,
++                              1, 1024, 1024, NMPWAIT_USE_DEFAULT_WAIT, NULL);
++    ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
++    ret = DisconnectNamedPipe(server);
++    ok(ret, "DisconnectNamedPipe failed, error %lu\n", GetLastError());
++    client = CreateFileA(PIPENAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
++    ok(client == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY,
++       "CreateFile returned %p, error %lu\n", client, GetLastError());
++    if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
++
++    /* a pending listen is completed with an error by the disconnect */
++    overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    ret = ConnectNamedPipe(server, &overlapped);
++    ok(!ret && GetLastError() == ERROR_IO_PENDING, "ConnectNamedPipe returned %d, error %lu\n", ret, GetLastError());
++    ret = DisconnectNamedPipe(server);
++    ok(ret, "DisconnectNamedPipe failed, error %lu\n", GetLastError());
++    ok(WaitForSingleObject(overlapped.hEvent, 1000) == WAIT_OBJECT_0, "the pending listen was not completed\n");
++    ret = GetOverlappedResult(server, &overlapped, &transferred, FALSE);
++    ok(!ret && GetLastError() == ERROR_PIPE_NOT_CONNECTED,
++       "GetOverlappedResult returned %d, error %lu\n", ret, GetLastError());
++
++    /* listening again lets a client connect */
++    ret = ConnectNamedPipe(server, &overlapped);
++    ok(!ret && GetLastError() == ERROR_IO_PENDING, "ConnectNamedPipe returned %d, error %lu\n", ret, GetLastError());
++    client = CreateFileA(PIPENAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
++    ok(client != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError());
++    ret = GetOverlappedResult(server, &overlapped, &transferred, TRUE);
++    ok(ret, "GetOverlappedResult failed, error %lu\n", GetLastError());
++
++    CloseHandle(client);
++    CloseHandle(server);
++    CloseHandle(overlapped.hEvent);
++}
++
+ static void test_CreatePipe(void)
+ {
+     SECURITY_ATTRIBUTES pipe_attr;
+@@ -4426,6 +4470,7 @@ START_TEST(pipe)
+ 
+     if (test_DisconnectNamedPipe())
+         return;
++    test_DisconnectNamedPipe_listening();
+     test_CreateNamedPipe_instances_must_match();
+     test_NamedPipe_2();
+     test_CreateNamedPipe(PIPE_TYPE_BYTE);
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -1343,8 +1343,10 @@ static void pipe_server_ioctl( struct fd
+         case FILE_PIPE_CLOSING_STATE:
+             break;
+         case FILE_PIPE_LISTENING_STATE:
+-            set_error( STATUS_PIPE_LISTENING );
+-            return;
++            /* no client to drop: leave the listeners list, pending listens fail with STATUS_PIPE_DISCONNECTED */
++            list_remove( &server->entry );
++            async_wake_up( &server->listen_q, STATUS_PIPE_DISCONNECTED );
++            break;
+         case FILE_PIPE_DISCONNECTED_STATE:
+             set_error( STATUS_PIPE_DISCONNECTED );
+             return;

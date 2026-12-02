@@ -1,0 +1,185 @@
+diff -ru a/dlls/user32/tests/win.c b/dlls/user32/tests/win.c
+--- a/dlls/user32/tests/win.c	2026-12-02 12:41:42.064042331 +0200
++++ b/dlls/user32/tests/win.c	2026-12-02 12:41:42.065237271 +0200
+@@ -13660,6 +13660,83 @@
+     DestroyWindow(hwnd);
+ }
+ 
++static RECT visible_region_box( HWND hwnd )
++{
++    HRGN region = CreateRectRgn( 0, 0, 0, 0 );
++    HDC dc = GetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE );
++    RECT box = {0};
++
++    if (GetRandomRgn( dc, region, SYSRGN ) > 0) GetRgnBox( region, &box );
++    ReleaseDC( hwnd, dc );
++    DeleteObject( region );
++    return box;
++}
++
++/* waits while handling messages: creating a child of another process's window sends it messages */
++static DWORD wait_handling_messages( HANDLE handle, DWORD timeout )
++{
++    DWORD start = GetTickCount(), ret;
++    MSG msg;
++
++    while ((ret = MsgWaitForMultipleObjects( 1, &handle, FALSE, timeout - min( timeout, GetTickCount() - start ),
++                                             QS_ALLINPUT )) == WAIT_OBJECT_0 + 1)
++        while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
++    return ret;
++}
++
++static void hidden_ancestor_region_proc( HWND host )
++{
++    HANDLE ready = OpenEventA( EVENT_ALL_ACCESS, FALSE, "test_hidden_ancestor_ready" );
++    HANDLE hidden = OpenEventA( EVENT_ALL_ACCESS, FALSE, "test_hidden_ancestor_hidden" );
++    HWND child = CreateWindowExA( 0, "static", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, host, 0, 0, NULL );
++    RECT box = visible_region_box( child );
++
++    ok( !IsRectEmpty( &box ), "visible region of a window in a shown host of another process: empty\n" );
++    SetEvent( ready );
++    wait_handling_messages( hidden, 5000 );
++    box = visible_region_box( child );
++    ok( IsRectEmpty( &box ), "visible region of a window in a host hidden by another process: %s\n", wine_dbgstr_rect( &box ) );
++    DestroyWindow( child );
++    CloseHandle( ready );
++    CloseHandle( hidden );
++}
++
++/* A window under a hidden ancestor is not visible, so it has an empty visible region and cannot draw,
++ * also when it belongs to another process than the ancestor (an embedded browser in a hidden host). */
++static void test_hidden_ancestor_visible_region( const char *argv0 )
++{
++    HANDLE ready = CreateEventA( NULL, FALSE, FALSE, "test_hidden_ancestor_ready" );
++    HANDLE hidden = CreateEventA( NULL, FALSE, FALSE, "test_hidden_ancestor_hidden" );
++    HWND top, host, child;
++    PROCESS_INFORMATION info;
++    STARTUPINFOA startup = {.cb = sizeof(startup)};
++    char cmd[MAX_PATH];
++    RECT box;
++
++    top = CreateWindowExA( 0, "static", NULL, WS_POPUP | WS_VISIBLE, 0, 0, 100, 100, 0, 0, 0, NULL );
++    host = CreateWindowExA( 0, "static", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, top, 0, 0, NULL );
++    child = CreateWindowExA( 0, "static", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, host, 0, 0, NULL );
++    box = visible_region_box( child );
++    ok( !IsRectEmpty( &box ), "visible region of a window in a shown host: empty\n" );
++    ShowWindow( host, SW_HIDE );
++    box = visible_region_box( child );
++    ok( IsRectEmpty( &box ), "visible region of a window in a hidden host: %s\n", wine_dbgstr_rect( &box ) );
++    DestroyWindow( child );
++    ShowWindow( host, SW_SHOW );
++
++    sprintf( cmd, "%s win hidden_ancestor_region %p", argv0, host );
++    ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info ), "CreateProcess failed\n" );
++    ok( !wait_handling_messages( ready, 5000 ), "the other process did not create its window\n" );
++    ShowWindow( host, SW_HIDE );
++    SetEvent( hidden );
++    wait_handling_messages( info.hProcess, 5000 );
++    wait_child_process( &info );
++
++    DestroyWindow( top );
++    CloseHandle( ready );
++    CloseHandle( hidden );
++}
++
+ static void test_other_process_window(const char *argv0)
+ {
+     HANDLE window_ready_event, test_done_event;
+@@ -14875,6 +14952,11 @@
+             other_process_proc(hwnd);
+             return;
+         }
++        else if (!strcmp(argv[2], "hidden_ancestor_region"))
++        {
++            hidden_ancestor_region_proc(hwnd);
++            return;
++        }
+     }
+ 
+     if (argc == 3 && !strcmp(argv[2], "winproc_limit"))
+@@ -15026,6 +15108,7 @@
+     test_window_placement();
+     test_arrange_iconic_windows();
+     test_other_process_window(argv[0]);
++    test_hidden_ancestor_visible_region(argv[0]);
+     test_SC_SIZE();
+     test_cancel_mode();
+     test_DragDetect();
+diff -ru a/dlls/win32u/window.c b/dlls/win32u/window.c
+--- a/dlls/win32u/window.c	2026-12-02 12:41:42.055700649 +0200
++++ b/dlls/win32u/window.c	2026-12-02 12:41:42.056918359 +0200
+@@ -425,16 +425,52 @@
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
++/* Windows composes the presented frames of child windows in Z order, so a window stacked above a
++ * child window stays on top of its frames even when the child or its ancestors lack WS_CLIPSIBLINGS,
++ * where GDI clipping alone lets the frame cover it. Returns the visible windows stacked above hwnd
++ * or above any of its ancestors below the top-level window, in screen coordinates (as the clip
++ * region of NtUserGetDCEx and the visible region are), or 0. */
++static HRGN get_windows_above_region( HWND hwnd )
++{
++    HWND desktop = get_desktop_window(), child, parent, sibling;
++    UINT dpi = get_dpi_for_window( hwnd );
++    HRGN region = 0, sibling_region;
++    RECT rect;
++
++    for (child = hwnd; (parent = NtUserGetAncestor( child, GA_PARENT )) && parent != desktop; child = parent)
++    {
++        for (sibling = get_window_relative( child, GW_HWNDPREV ); sibling; sibling = get_window_relative( sibling, GW_HWNDPREV ))
++        {
++            if (!(get_window_long( sibling, GWL_STYLE ) & WS_VISIBLE) || !get_window_rect( sibling, &rect, dpi )) continue;
++            if (!(sibling_region = NtGdiCreateRectRgn( rect.left, rect.top, rect.right, rect.bottom ))) continue;
++            if (!region) region = sibling_region;
++            else
++            {
++                NtGdiCombineRgn( region, region, sibling_region, RGN_OR );
++                NtGdiDeleteObjectApp( sibling_region );
++            }
++        }
++    }
++    return region;
++}
++
+ void client_surface_present( struct client_surface *surface )
+ {
+     HDC hdc = 0;
++    HRGN above;
+     HWND hwnd;
+ 
+     pthread_mutex_lock( &surfaces_lock );
+     if ((hwnd = surface->hwnd))
+     {
+         client_surface_update_locked( surface );
+-        if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE );
++        if (surface->offscreen)
++        {
++            /* the DC takes ownership of the excluded region and frees it when released */
++            above = get_windows_above_region( hwnd );
++            hdc = NtUserGetDCEx( hwnd, above, DCX_CACHE | DCX_USESTYLE | (above ? DCX_EXCLUDERGN : 0) );
++            if (!hdc && above) NtGdiDeleteObjectApp( above );
++        }
+         surface->funcs->present( surface, hdc );
+         if (hdc) NtUserReleaseDC( hwnd, hdc );
+     }
+diff -ru a/server/window.c b/server/window.c
+--- a/server/window.c	2026-12-02 12:41:42.060145060 +0200
++++ b/server/window.c	2026-12-02 12:41:42.061044060 +0200
+@@ -1316,13 +1316,16 @@
+ static struct region *get_visible_region( struct window *win, unsigned int flags )
+ {
+     struct region *tmp = NULL, *region;
++    struct window *ancestor;
+     int offset_x, offset_y;
+ 
+     if (!(region = create_empty_region())) return NULL;
+ 
+-    /* first check if all ancestors are visible */
++    /* first check if all ancestors are visible (a child of a hidden or minimized window is not) */
+ 
+     if (!is_visible( win )) return region;  /* empty region */
++    for (ancestor = win->parent; ancestor && !is_desktop_window( ancestor ); ancestor = ancestor->parent)
++        if (!is_visible( ancestor ) || is_minimized( ancestor )) return region;  /* empty region */
+ 
+     if (is_desktop_window( win ))
+     {

@@ -1,0 +1,227 @@
+diff -ru a/dlls/advapi32/advapi32_misc.h b/dlls/advapi32/advapi32_misc.h
+--- a/dlls/advapi32/advapi32_misc.h	2026-12-01 17:12:04.632846131 +0200
++++ b/dlls/advapi32/advapi32_misc.h	2026-12-01 17:12:04.645055163 +0200
+@@ -30,6 +30,7 @@
+ 
+ BOOL lookup_local_wellknown_name(const LSA_UNICODE_STRING*, PSID, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE, BOOL*);
+ BOOL lookup_local_user_name(const LSA_UNICODE_STRING*, PSID, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE, BOOL*);
++BOOL lookup_service_name(const LSA_UNICODE_STRING*, PSID, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE, BOOL*);
+ const WCHAR *get_wellknown_privilege_name(const LUID *);
+ 
+ /* memory allocation functions */
+diff -ru a/dlls/advapi32/lsa.c b/dlls/advapi32/lsa.c
+--- a/dlls/advapi32/lsa.c	2026-12-01 17:12:04.632801761 +0200
++++ b/dlls/advapi32/lsa.c	2026-12-01 17:12:04.644972963 +0200
+@@ -403,6 +403,8 @@
+     ret = lookup_local_wellknown_name( name, sid, sid_size, domain, domain_size, use, handled );
+     if (!*handled)
+         ret = lookup_local_user_name( name, sid, sid_size, domain, domain_size, use, handled );
++    if (!*handled)
++        ret = lookup_service_name( name, sid, sid_size, domain, domain_size, use, handled );
+ 
+     return ret;
+ }
+diff -ru a/dlls/advapi32/security.c b/dlls/advapi32/security.c
+--- a/dlls/advapi32/security.c	2026-12-01 17:12:04.632699471 +0200
++++ b/dlls/advapi32/security.c	2026-12-01 17:12:19.730921910 +0200
+@@ -810,6 +810,71 @@
+     return LookupAccountSidA(NULL, sid, account, accountSize, domain, domainSize, name_use);
+ }
+ 
++/* Service SIDs ("NT SERVICE\name") are S-1-5-80 followed by the SHA-1 of the upper-case service name
++ * (UTF-16) as five subauthorities. Windows names them for installed services; SQL Server, for one, looks
++ * up NT SERVICE\SQLWriter when it sets up a LocalDB instance. */
++typedef struct
++{
++   ULONG Unknown[6];
++   ULONG State[5];
++   ULONG Count[2];
++   UCHAR Buffer[64];
++} SHA_CTX;
++
++extern void WINAPI A_SHAInit( SHA_CTX *context );
++extern void WINAPI A_SHAUpdate( SHA_CTX *context, const unsigned char *buffer, UINT size );
++extern void WINAPI A_SHAFinal( SHA_CTX *context, ULONG *result );
++
++static const WCHAR service_domain[] = L"NT SERVICE";
++
++static void make_service_sid( const WCHAR *name, DWORD name_len, MAX_SID *sid )
++{
++    SID_IDENTIFIER_AUTHORITY nt_authority = { SECURITY_NT_AUTHORITY };
++    WCHAR upper[MAX_PATH];
++    ULONG hash[5];
++    SHA_CTX context;
++    DWORD i;
++
++    for (i = 0; i < name_len && i < ARRAY_SIZE(upper); i++) upper[i] = towupper( name[i] );
++    A_SHAInit( &context );
++    A_SHAUpdate( &context, (const unsigned char *)upper, i * sizeof(WCHAR) );
++    A_SHAFinal( &context, hash );
++
++    InitializeSid( sid, &nt_authority, 6 );
++    sid->SubAuthority[0] = SECURITY_SERVICE_ID_BASE_RID;
++    for (i = 0; i < 5; i++) sid->SubAuthority[i + 1] = hash[i];
++}
++
++/* finds the installed service whose service SID is sid */
++static BOOL lookup_service_sid( PSID sid, WCHAR *name, DWORD name_size )
++{
++    SID_IDENTIFIER_AUTHORITY nt_authority = { SECURITY_NT_AUTHORITY };
++    WCHAR key_name[MAX_PATH];
++    MAX_SID service_sid;
++    DWORD index, len;
++    HKEY services;
++    BOOL found = FALSE;
++
++    if (memcmp( GetSidIdentifierAuthority( sid ), &nt_authority, sizeof(nt_authority) ) ||
++        *GetSidSubAuthorityCount( sid ) != 6 || *GetSidSubAuthority( sid, 0 ) != SECURITY_SERVICE_ID_BASE_RID)
++        return FALSE;
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services", 0, KEY_ENUMERATE_SUB_KEYS, &services ))
++        return FALSE;
++    for (index = 0; !found; index++)
++    {
++        len = ARRAY_SIZE(key_name);
++        if (RegEnumKeyExW( services, index, key_name, &len, NULL, NULL, NULL, NULL )) break;
++        make_service_sid( key_name, len, &service_sid );
++        if (EqualSid( sid, &service_sid ))
++        {
++            lstrcpynW( name, key_name, name_size );
++            found = TRUE;
++        }
++    }
++    RegCloseKey( services );
++    return found;
++}
++
+ /******************************************************************************
+  * LookupAccountSidW [ADVAPI32.@]
+  *
+@@ -839,6 +904,7 @@
+     SID_NAME_USE use = 0;
+     LPWSTR computer_name = NULL;
+     LPWSTR account_name = NULL;
++    WCHAR service_name[MAX_PATH];
+ 
+     TRACE("(%s,sid=%s,%p,%p(%lu),%p,%p(%lu),%p)\n",
+ 	  debugstr_w(system),debugstr_sid(sid),
+@@ -950,6 +1016,12 @@
+         }
+     }
+ 
++    if (dm == NULL && lookup_service_sid( sid, service_name, ARRAY_SIZE(service_name) )) {
++        dm = service_domain;
++        ac = service_name;
++        use = SidTypeWellKnownGroup;
++    }
++
+     if (dm) {
+         DWORD ac_len = lstrlenW(ac);
+         DWORD dm_len = lstrlenW(dm);
+@@ -1331,6 +1403,48 @@
+     return ret;
+ }
+ 
++/*
++ * Helper function for LookupAccountNameW: NT SERVICE\name for installed services
++ */
++BOOL lookup_service_name( const LSA_UNICODE_STRING *account_and_domain, PSID Sid, LPDWORD cbSid,
++                          LPWSTR ReferencedDomainName, LPDWORD cchReferencedDomainName,
++                          PSID_NAME_USE peUse, BOOL *handled )
++{
++    DWORD sid_size, domain_len = ARRAY_SIZE(service_domain) - 1;
++    LSA_UNICODE_STRING account, domain;
++    WCHAR key_name[MAX_PATH + 40];
++    MAX_SID service_sid;
++    HKEY key;
++
++    *handled = FALSE;
++    split_domain_account( account_and_domain, &account, &domain );
++    if (!domain.Buffer || domain.Length != domain_len * sizeof(WCHAR) ||
++        wcsnicmp( domain.Buffer, service_domain, domain_len ) ||
++        !account.Length || account.Length >= MAX_PATH * sizeof(WCHAR))
++        return TRUE;
++    swprintf( key_name, ARRAY_SIZE(key_name), L"System\\CurrentControlSet\\Services\\%.*s",
++              (int)(account.Length / sizeof(WCHAR)), account.Buffer );
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_QUERY_VALUE, &key )) return TRUE;
++    RegCloseKey( key );
++
++    *handled = TRUE;
++    make_service_sid( account.Buffer, account.Length / sizeof(WCHAR), &service_sid );
++    sid_size = GetLengthSid( &service_sid );
++    if (*cbSid < sid_size || *cchReferencedDomainName <= domain_len)
++    {
++        *cbSid = sid_size;
++        *cchReferencedDomainName = domain_len + 1;
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    if (Sid) CopySid( *cbSid, Sid, &service_sid );
++    *cbSid = sid_size;
++    if (ReferencedDomainName) lstrcpyW( ReferencedDomainName, service_domain );
++    *cchReferencedDomainName = domain_len;
++    *peUse = SidTypeWellKnownGroup;
++    return TRUE;
++}
++
+ BOOL lookup_local_user_name( const LSA_UNICODE_STRING *account_and_domain,
+                              PSID Sid, LPDWORD cbSid,
+                              LPWSTR ReferencedDomainName,
+@@ -1422,6 +1536,11 @@
+     if (handled)
+         return ret;
+ 
++    ret = lookup_service_name( &account, Sid, cbSid, ReferencedDomainName,
++                               cchReferencedDomainName, peUse, &handled );
++    if (handled)
++        return ret;
++
+     SetLastError( ERROR_NONE_MAPPED );
+     return FALSE;
+ }
+diff -ru a/dlls/advapi32/tests/security.c b/dlls/advapi32/tests/security.c
+--- a/dlls/advapi32/tests/security.c	2026-12-01 17:12:04.633725731 +0200
++++ b/dlls/advapi32/tests/security.c	2026-12-01 17:12:04.645849386 +0200
+@@ -1753,6 +1753,35 @@
+ }
+ 
+ /* test GetTokenInformation for the various attributes */
++static void test_service_sid_lookup(void)
++{
++    WCHAR name[64], domain[64];
++    DWORD sid_size, name_size, domain_size;
++    SID_NAME_USE use;
++    char sid_buffer[SECURITY_MAX_SID_SIZE];
++    SID *sid = (SID *)sid_buffer;
++    BOOL ret;
++
++    /* NT SERVICE\name: S-1-5-80 and the SHA-1 of the service name, for installed services */
++    sid_size = sizeof(sid_buffer);
++    domain_size = ARRAY_SIZE(domain);
++    ret = LookupAccountNameW(NULL, L"NT SERVICE\\PlugPlay", sid, &sid_size, domain, &domain_size, &use);
++    ok(ret, "LookupAccountNameW failed with error %lu\n", GetLastError());
++    if (!ret) return;
++    ok(use == SidTypeWellKnownGroup, "got use %d\n", use);
++    ok(!wcsicmp(domain, L"NT SERVICE"), "got domain %s\n", wine_dbgstr_w(domain));
++    ok(sid->SubAuthorityCount == 6 && sid->SubAuthority[0] == SECURITY_SERVICE_ID_BASE_RID,
++       "got %u subauthorities, first %lu\n", sid->SubAuthorityCount, sid->SubAuthority[0]);
++
++    name_size = ARRAY_SIZE(name);
++    domain_size = ARRAY_SIZE(domain);
++    ret = LookupAccountSidW(NULL, sid, name, &name_size, domain, &domain_size, &use);
++    ok(ret, "LookupAccountSidW failed with error %lu\n", GetLastError());
++    ok(!wcsicmp(name, L"PlugPlay"), "got name %s\n", wine_dbgstr_w(name));
++    ok(!wcsicmp(domain, L"NT SERVICE"), "got domain %s\n", wine_dbgstr_w(domain));
++    ok(use == SidTypeWellKnownGroup, "got use %d\n", use);
++}
++
+ static void test_token_attr(void)
+ {
+     HANDLE Token, ImpersonationToken;
+@@ -9043,6 +9072,7 @@
+     test_FileSecurity();
+     test_AccessCheck();
+     test_token_attr();
++    test_service_sid_lookup();
+     test_GetTokenInformation();
+     test_LookupAccountSid();
+     test_LookupAccountName();

@@ -1,0 +1,135 @@
+diff -ru a/dlls/riched20/paint.c b/dlls/riched20/paint.c
+--- a/dlls/riched20/paint.c	2026-12-01 18:24:23.967573915 +0200
++++ b/dlls/riched20/paint.c	2026-12-01 18:24:23.968460695 +0200
+@@ -316,7 +316,7 @@
+         old_text = SetTextColor( hdc, text_color );
+         if (selected) old_back = SetBkColor( hdc, back_color );
+ 
+-        ExtTextOutW( hdc, x, y - y_offset, selected ? ETO_OPAQUE : 0, &rect, space, 1, &run->nWidth );
++        ExtTextOutW( hdc, x, y - y_offset - run->style->tm.tmAscent, selected ? ETO_OPAQUE : 0, &rect, space, 1, &run->nWidth );
+ 
+         if (selected) SetBkColor( hdc, old_back );
+         SetTextColor( hdc, old_text );
+@@ -366,12 +366,15 @@
+     old_text = SetTextColor( c->hDC, text_color );
+     if (paint_bg) old_back = SetBkColor( c->hDC, back_color );
+ 
++    /* y is the baseline; the text is drawn from the top of its character cell, see draw_paragraph() */
+     if (run->para->nFlags & MEPF_COMPLEX)
+-        ScriptTextOut( c->hDC, &run->style->script_cache, x, y, paint_bg ? ETO_OPAQUE : 0, sel_rect,
++        ScriptTextOut( c->hDC, &run->style->script_cache, x, y - run->style->tm.tmAscent,
++                       paint_bg ? ETO_OPAQUE : 0, sel_rect,
+                        &run->script_analysis, NULL, 0, run->glyphs, run->num_glyphs, run->advances,
+                        NULL, run->offsets );
+     else
+-        ExtTextOutW( c->hDC, x, y, paint_bg ? ETO_OPAQUE : 0, sel_rect, text, run->len, NULL );
++        ExtTextOutW( c->hDC, x, y - run->style->tm.tmAscent, paint_bg ? ETO_OPAQUE : 0, sel_rect,
++                     text, run->len, NULL );
+ 
+     if (paint_bg) SetBkColor( c->hDC, old_back );
+     SetTextColor( c->hDC, old_text );
+@@ -432,7 +435,13 @@
+     draw_text( c, run, x, y - yOffset, FALSE, &tmp_rect );
+   }
+   else
+-    draw_text( c, run, x, y - yOffset, FALSE, NULL );
++  {
++    /* The row's rectangle, without ETO_CLIPPED or ETO_OPAQUE: it changes nothing on screen, but it is
++     * recorded when drawing to a metafile. Programs that replay a RichEdit's drawing (e.g. Autodesk's
++     * TextEngine) take each line's top and bottom from it, as native RichEdit always passes one. */
++    RECT row_rect = { c->rcView.left, ymin, c->rcView.right, ymin + cy };
++    draw_text( c, run, x, y - yOffset, FALSE, &row_rect );
++  }
+ 
+   if (sel_rgn)
+   {
+@@ -926,7 +935,8 @@
+         x = c->pt.x + para->para_num.pt.x;
+         y = c->pt.y + para->pt.y + para->para_num.pt.y;
+ 
+-        ExtTextOutW( c->hDC, x, y, 0, NULL, para->para_num.text->szData, para->para_num.text->nLen, NULL );
++        ExtTextOutW( c->hDC, x, y - para->para_num.style->tm.tmAscent, 0, NULL,
++                     para->para_num.text->szData, para->para_num.text->nLen, NULL );
+ 
+         SetTextColor( c->hDC, old_text );
+     }
+@@ -934,7 +944,11 @@
+ 
+ static void draw_paragraph( ME_Context *c, ME_Paragraph *para )
+ {
+-  int align = SetTextAlign(c->hDC, TA_BASELINE);
++  /* Text is drawn from the top of its character cell (TA_TOP), as native RichEdit does. On screen this
++   * equals drawing from the baseline, but the reference point is recorded when drawing to a metafile:
++   * programs that replay a RichEdit's drawing (e.g. Autodesk's TextEngine, used by Revit) place each
++   * run's baseline at the recorded point plus the font's ascent without asking for the alignment. */
++  int align = SetTextAlign(c->hDC, TA_TOP | TA_LEFT);
+   ME_DisplayItem *p;
+   ME_Cell *cell;
+   ME_Run *run;
+diff -ru a/dlls/riched20/tests/editor.c b/dlls/riched20/tests/editor.c
+--- a/dlls/riched20/tests/editor.c	2026-12-01 18:24:23.968797223 +0200
++++ b/dlls/riched20/tests/editor.c	2026-12-01 18:24:23.981074648 +0200
+@@ -1629,6 +1629,55 @@
+   return second_line.y - first_line.y;
+ }
+ 
++struct metafile_text
++{
++  int count;          /* text records seen */
++  DWORD align;        /* text alignment in effect for the first one */
++  POINTL reference;   /* its reference point */
++  RECTL rect;         /* the rectangle passed with it */
++};
++
++static int CALLBACK metafile_text_proc(HDC hdc, HANDLETABLE *handles, const ENHMETARECORD *record,
++                                       int handle_count, LPARAM param)
++{
++  struct metafile_text *info = (struct metafile_text *)param;
++
++  if (record->iType == EMR_SETTEXTALIGN && !info->count)
++    info->align = ((const EMRSETTEXTALIGN *)record)->iMode;
++  if (record->iType == EMR_EXTTEXTOUTW && !info->count++)
++  {
++    const EMREXTTEXTOUTW *text = (const EMREXTTEXTOUTW *)record;
++    info->reference = text->emrtext.ptlReference;
++    info->rect = text->emrtext.rcl;
++  }
++  return 1;
++}
++
++/* A control drawn into a metafile records each run from the top of its character cell, together with
++ * the rectangle of its row; programs that replay the metafile rely on both. */
++static void test_metafile_text_origin(void)
++{
++  struct metafile_text info = { 0 };
++  HWND hwnd = new_richedit(NULL);
++  HENHMETAFILE metafile;
++  HDC hdc;
++
++  SendMessageA(hwnd, WM_SETTEXT, 0, (LPARAM)"gy");
++  hdc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
++  ok(hdc != NULL, "CreateEnhMetaFileW failed\n");
++  SendMessageA(hwnd, WM_PRINTCLIENT, (WPARAM)hdc, PRF_CLIENT);
++  metafile = CloseEnhMetaFile(hdc);
++  EnumEnhMetaFile(NULL, metafile, metafile_text_proc, &info, NULL);
++  DeleteEnhMetaFile(metafile);
++
++  ok(info.count > 0, "no text was recorded\n");
++  ok(!(info.align & (TA_BASELINE | TA_BOTTOM)), "text alignment %#lx is not TA_TOP\n", info.align);
++  ok(info.rect.bottom > info.rect.top, "no row rectangle: top %ld, bottom %ld\n", info.rect.top, info.rect.bottom);
++  ok(info.reference.y == info.rect.top, "reference y %ld is not the row's top %ld\n",
++     info.reference.y, info.rect.top);
++  DestroyWindow(hwnd);
++}
++
+ /* Rules 3 ("at least") and 4 ("exactly") give the whole line-to-line distance in twips, zoomed once. */
+ static void test_line_spacing_rules(void)
+ {
+@@ -9432,6 +9481,7 @@
+   test_EM_CHARFROMPOS();
+   test_SETPARAFORMAT();
+   test_line_spacing_rules();
++  test_metafile_text_origin();
+   test_word_wrap();
+   test_autoscroll();
+   test_format_rect();

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Revit Wine Installer
+Comment=Installs Autodesk Revit 2027 into a Wine prefix
+Exec=revit-wine-installer
+Icon=revit-wine-installer
+Terminal=false
+Categories=Utility;

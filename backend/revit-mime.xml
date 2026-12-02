@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- File types Revit opens, so a double-click in the file manager starts Revit in the Wine prefix.
+     shared-mime-info has none for them and IANA has no registered type, hence the x- names.
+     Registered by install.sh step 5 with "xdg-mime install" (no vendor prefix needed). -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-autodesk-revit">
+    <comment>Autodesk Revit project</comment>
+    <glob pattern="*.rvt"/>
+  </mime-type>
+  <mime-type type="application/x-autodesk-revit-family">
+    <comment>Autodesk Revit family</comment>
+    <glob pattern="*.rfa"/>
+  </mime-type>
+</mime-info>

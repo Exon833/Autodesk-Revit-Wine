@@ -1,0 +1,168 @@
+From 8e2eb0da6d899e6cafd710f25e0caded5e6f5a82 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Philip=20K=C3=B6nig?= <73655112+phkoenig@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:08:14 +0100
+Subject: [PATCH] shdocvw: Implement IEParseDisplayNameWithBCW for URLs.
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The desktop folder forwards URLs to this function, so until now
+SHParseDisplayName(), SHCreateItemFromParsingName() and the desktop's
+IShellFolder::ParseDisplayName() failed with E_FAIL for every URL.
+Native returns a PIDL made of a PT_GUID item for CLSID_Internet followed
+by an item that holds the URL as a Unicode string, with the scheme in
+lower case.
+
+MFC's CRecentFileList::Add() passes the document path to
+SHCreateItemFromParsingName() and throws when it fails. Autodesk Revit
+2027 uses CLD:// paths for cloud models and aborts opening them.
+
+Signed-off-by: Philip König <73655112+phkoenig@users.noreply.github.com>
+---
+ dlls/shdocvw/shdocvw_main.c    | 68 +++++++++++++++++++++++++++++++++-
+ dlls/shell32/tests/shlfolder.c | 30 +++++++++++++--
+ 2 files changed, 92 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/shdocvw/shdocvw_main.c b/dlls/shdocvw/shdocvw_main.c
+index 9ddbfdd..df7cd30 100644
+--- a/dlls/shdocvw/shdocvw_main.c
++++ b/dlls/shdocvw/shdocvw_main.c
+@@ -29,6 +29,7 @@
+ 
+ #include "winreg.h"
+ #include "wininet.h"
++#include "shlwapi.h"
+ #include "isguids.h"
+ 
+ #include "initguid.h"
+@@ -291,14 +292,77 @@ DWORD WINAPI StopWatchWFORWARD(DWORD dwClass, LPCWSTR lpszStr, DWORD dwUnknown,
+     return ERROR_CALL_NOT_IMPLEMENTED;
+ }
+ 
++/* Layout of the PIDL that native returns for a URL: a PT_GUID item for the
++ * Internet folder followed by an item holding the URL as a Unicode string. */
++struct guid_item
++{
++    WORD  cb;
++    BYTE  type;           /* PT_GUID */
++    BYTE  unknown;
++    GUID  guid;
++};
++
++struct url_item
++{
++    WORD  cb;
++    BYTE  type;           /* 0x61 */
++    BYTE  flags;          /* 0x80 */
++    DWORD unknown;
++    WCHAR url[1];         /* NUL-terminated, followed by an empty WORD */
++};
++
++C_ASSERT(sizeof(struct guid_item) == 20);
++C_ASSERT(offsetof(struct url_item, url) == 8);
++
+ /******************************************************************
+  *  IEParseDisplayNameWithBCW (SHDOCVW.218)
+  */
+ HRESULT WINAPI IEParseDisplayNameWithBCW(DWORD codepage, LPCWSTR lpszDisplayName, LPBC pbc, LPITEMIDLIST *ppidl)
+ {
++    struct guid_item *guid_item;
++    struct url_item *url_item;
++    PARSEDURLW urldata;
++    SIZE_T len, url_cb, size;
++    UINT i;
++
+     /* Guessing at parameter 3 based on IShellFolder's  ParseDisplayName */
+-    FIXME("stub: 0x%lx %s %p %p\n",codepage,debugstr_w(lpszDisplayName),pbc,ppidl);
+-    return E_FAIL;
++    TRACE("0x%lx %s %p %p\n", codepage, debugstr_w(lpszDisplayName), pbc, ppidl);
++
++    if (!ppidl)
++        return E_INVALIDARG;
++    *ppidl = NULL;
++    if (!lpszDisplayName || !*lpszDisplayName)
++        return E_INVALIDARG;
++
++    urldata.cbSize = sizeof(urldata);
++    if (FAILED(ParseURLW(lpszDisplayName, &urldata)))
++        return E_FAIL;
++
++    len = lstrlenW(lpszDisplayName) + 1;
++    url_cb = offsetof(struct url_item, url) + len * sizeof(WCHAR) + sizeof(WORD);
++    if (url_cb > 0xffff)
++        return E_FAIL;
++
++    size = sizeof(*guid_item) + url_cb + sizeof(WORD);
++    if (!(guid_item = CoTaskMemAlloc(size)))
++        return E_OUTOFMEMORY;
++    memset(guid_item, 0, size);
++
++    guid_item->cb = sizeof(*guid_item);
++    guid_item->type = 0x1f;
++    guid_item->guid = CLSID_Internet;
++
++    url_item = (struct url_item *)(guid_item + 1);
++    url_item->cb = url_cb;
++    url_item->type = 0x61;
++    url_item->flags = 0x80;
++    memcpy(url_item->url, lpszDisplayName, len * sizeof(WCHAR));
++    /* native stores the scheme in lower case */
++    for (i = 0; i < urldata.cchProtocol; i++)
++        url_item->url[i] = towlower(url_item->url[i]);
++
++    *ppidl = (LPITEMIDLIST)guid_item;
++    return S_OK;
+ }
+ 
+ /******************************************************************
+diff --git a/dlls/shell32/tests/shlfolder.c b/dlls/shell32/tests/shlfolder.c
+index 08c8c73..7552b44 100644
+--- a/dlls/shell32/tests/shlfolder.c
++++ b/dlls/shell32/tests/shlfolder.c
+@@ -213,10 +213,10 @@ static struct
+     {L"test\\", 0x80070002},
+     {L"sub\\dir", 0x80070002},
+     {L"sub/dir", E_INVALIDARG, 1},
+-    {L"http:", S_OK, 1},
+-    {L"http:test", S_OK, 1},
+-    {L"http:\\test", S_OK, 1},
+-    {L"xx:", S_OK, 1},
++    {L"http:", S_OK},
++    {L"http:test", S_OK},
++    {L"http:\\test", S_OK},
++    {L"xx:", S_OK},
+ };
+ 
+ static void test_ParseDisplayName(void)
+@@ -245,6 +245,28 @@ static void test_ParseDisplayName(void)
+             CoTaskMemFree(pidl);
+     }
+ 
++    /* URLs are parsed into a child of the Internet folder. */
++    hr = IShellFolder_ParseDisplayName(desktop, NULL, NULL, (WCHAR *)L"http://www.winehq.org/", NULL, &pidl, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    if (hr == S_OK)
++    {
++        ITEMIDLIST *child = ILGetNext(pidl);
++
++        ok(pidl->mkid.cb == 20, "got cb %u\n", pidl->mkid.cb);
++        ok(pidl->mkid.abID[0] == 0x1f, "got type %#x\n", pidl->mkid.abID[0]);
++        ok(IsEqualGUID((const GUID *)&pidl->mkid.abID[2], &CLSID_Internet), "got %s\n",
++           wine_dbgstr_guid((const GUID *)&pidl->mkid.abID[2]));
++        ok(child && child->mkid.cb, "expected a second item\n");
++        if (child && child->mkid.cb)
++        {
++            ok(child->mkid.abID[0] == 0x61, "got type %#x\n", child->mkid.abID[0]);
++            ok(!wcscmp((const WCHAR *)&child->mkid.abID[6], L"http://www.winehq.org/"), "got %s\n",
++               wine_dbgstr_w((const WCHAR *)&child->mkid.abID[6]));
++            ok(!ILGetNext(child)->mkid.cb, "expected two items\n");
++        }
++        CoTaskMemFree(pidl);
++    }
++
+     /* I thought that perhaps the DesktopFolder's ParseDisplayName would recognize the
+      * path corresponding to CSIDL_PERSONAL and return a CLSID_MyDocuments PIDL. Turns
+      * out it doesn't. The magic seems to happen in the file dialogs, then. */
+-- 
+2.56.0
+

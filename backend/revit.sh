@@ -99,6 +99,12 @@ cmp -s "$HERE/appkeyfix/mpr.dll" "$ver/mpr.dll" || cp "$HERE/appkeyfix/mpr.dll" 
 # shortcut: a watchdog, not a fix in TextEngine or DXVK; drop it when Revit exits by itself.
 exit_grace_seconds="${REVIT_EXIT_GRACE_SECONDS:-30}"
 journals="$WINEPREFIX/drive_c/users/$(id -un)/AppData/Local/Autodesk/Revit/Autodesk $(basename "$ver")/Journals"
+# Journal playback (revit.sh path/to/script.txt): Revit writes the new journal next to the played-back
+# script, not into Journals, so the watchdog also looks in the folders of .txt arguments.
+journal_dirs=("$journals")
+for a in "$@"; do
+    case "${a,,}" in *.txt) [ -f "$a" ] && journal_dirs+=("$(dirname "$(readlink -f "$a")")") ;; esac
+done
 launch_log="$WINEPREFIX/install-logs/revit-launch.log"
 mkdir -p "$(dirname "$launch_log")"
 log() {   # to the launch log; also to the terminal when there is one (the GUI already sends stderr to the log)
@@ -110,12 +116,29 @@ started_marker="$(mktemp)"
 log "starting $(basename "$ver") ${args[*]}"
 wine "C:\\Program Files\\Autodesk\\$(basename "$ver")\\Revit.exe" "${args[@]}" &
 revit_pid=$!
+# Guard the vendor exit watchdog against PID reuse before sending a signal.
+process_start() {
+    local procstat rest
+    local -a fields
+    IFS= read -r procstat <"/proc/$1/stat" 2>/dev/null || return 1
+    rest=${procstat##*) }
+    read -r -a fields <<<"$rest"
+    printf '%s\n' "${fields[19]:-}"
+}
+revit_start=$(process_start "$revit_pid")
+same_revit() {
+    [[ -n $revit_start && $(process_start "$revit_pid") == "$revit_start" ]] || return 1
+    tr '\0' '\n' <"/proc/$revit_pid/environ" 2>/dev/null |
+        grep -qxF "WINEPREFIX=$WINEPREFIX" || return 1
+    tr '\0' ' ' <"/proc/$revit_pid/cmdline" 2>/dev/null | grep -qF 'Revit.exe'
+}
 while kill -0 "$revit_pid" 2>/dev/null; do
     sleep 5
-    journal="$(find "$journals" -maxdepth 1 -name 'journal.*.txt' -newer "$started_marker" 2>/dev/null | sort | tail -1)"
+    journal="$(find "${journal_dirs[@]}" -maxdepth 1 -name 'journal.*.txt' -newer "$started_marker" -printf '%T@ %p\n' 2>/dev/null |
+        sort -n | tail -1 | cut -d' ' -f2-)"
     [ -n "$journal" ] && grep -aq 'Jrn.CloseRevitMainFrame' "$journal" || continue
     for _ in $(seq "$exit_grace_seconds"); do sleep 1; kill -0 "$revit_pid" 2>/dev/null || break; done
-    if kill -0 "$revit_pid" 2>/dev/null; then
+    if same_revit; then
         log "Revit still running $exit_grace_seconds s after its window closed (exit deadlock, known limitation 12); ending it"
         kill -9 "$revit_pid"
     fi

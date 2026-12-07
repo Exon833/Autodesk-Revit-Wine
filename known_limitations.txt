@@ -31,9 +31,10 @@ Progress log: progress.md
    does not export; the proxy appkeyfix/mpr.dll now fills that import (and the
    three other dialog DPI functions).
    Microsoft's RichEdit (option a) is no longer needed.
-   Still to do: send riched20-tom.patch to Wine (gitlab.winehq.org merge
-   request); that is published under the account holder's name, so it waits
-   for the account holder.
+   Not to be sent to Wine as code: WineHQ does not accept LLM-generated code
+   (gitlab.winehq.org/winehq/winehq/-/wikis/home#no-llm-generated-code, pointed
+   out in pull request #1). Only the findings can go to Wine's bug tracker,
+   under the account holder's name, so that waits for the account holder.
    Still to do: rebuild the AppImage (./build-appimage.sh); the one built at
    00:36 predates richeditfix/, the DXVK step and the new mpr.dll.
 
@@ -106,6 +107,17 @@ Progress log: progress.md
    the virtual desktop, so it could not be pressed here).
    Left as is: 1-pixel lines look slightly dimmer after smoothing (any
    anti-aliasing spreads a 1-pixel line over neighbouring pixels).
+
+Solved on 2026-12-07 (item 19, kept for reference; contributed in pull request #1 by phkoenig)
+- 19. Cloud models (ACC, BIM 360) ended with "Cancelled" right after loading:
+     MFC's CRecentFileList::Add() passes the CLD:// path to
+     SHCreateItemFromParsingName(), and Wine's shdocvw.IEParseDisplayNameWithBCW,
+     which the desktop folder hands every URL, was a stub returning E_FAIL.
+     Fix: backend/winebuild/shell-url-parsing.patch returns Windows' PIDL (an
+     Internet-folder item, then the URL item). Checked here: a standalone program
+     fails 4 of 11 checks on the shipped Wine and passes all 11 with the patch
+     (http:// and CLD:// paths, SHCreateItemFromParsingName, file paths unchanged).
+     Opening a real cloud model needs a person with an ACC/BIM 360 project.
 
 Solved on 2026-12-02 (item 18, kept for reference)
 - 18. After opening the Model Browser (the button right of the Revit logo,

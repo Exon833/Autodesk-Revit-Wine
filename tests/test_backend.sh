@@ -117,6 +117,10 @@ check grep -q '"$script_folder/child-window-drawing.patch"' "$B/winebuild/build.
 check grep -q 'is_visible( ancestor ) || is_minimized( ancestor )' "$B/winebuild/child-window-drawing.patch"
 check grep -q 'get_windows_above_region' "$B/winebuild/child-window-drawing.patch"
 check grep -q 'test_hidden_ancestor_visible_region' "$B/winebuild/child-window-drawing.patch"
+# Cloud models (CLD:// paths): shdocvw's IEParseDisplayNameWithBCW is implemented, with shell32 tests.
+check grep -q '"$script_folder/shell-url-parsing.patch"' "$B/winebuild/build.sh"
+check grep -q 'guid_item->guid = CLSID_Internet' "$B/winebuild/shell-url-parsing.patch"
+check grep -q 'URLs are parsed into a child of the Internet folder' "$B/winebuild/shell-url-parsing.patch"
 # Sheets are drawn without MSAA: vkBasalt's SMAA smooths Revit's canvas (built into the runtime, enabled by revit.sh).
 check bash -n "$B/graphicsbuild/build.sh"
 check grep -qF '"$backend_folder/graphicsbuild/build.sh" "$staging_install.runtime"' "$B/winebuild/build.sh"
@@ -198,9 +202,10 @@ for launcher in revit.sh urlhandler.sh; do
     check test $? -eq 1
     check grep -q "$launcher: $W/wine/bin/wine is missing (the Wine that ships with the installer); run install.sh again." "$W/$launcher.err"
 done
-# The fake bundled Wine: wine records the journal line and hangs, wineserver records how it was called.
+# The fake bundled Wine: wine records the journal line and hangs under Revit.exe's name (real Wine shows
+# the Windows program in /proc/PID/cmdline, which revit.sh checks before ending it); wineserver records how it was called.
 mkdir -p "$W/wine/bin"
-printf '#!/bin/sh\nsleep 1\nprintf "%s" >"%s/journal.0001.txt"\nexec sleep 300\n' "' [Jrn.CloseRevitMainFrame] 1" "$journal_folder" >"$W/wine/bin/wine"
+printf '#!/bin/bash\nsleep 1\nprintf "%s" >"%s/journal.0001.txt"\nexec -a "C:\\\\Program Files\\\\Autodesk\\\\Revit 2027\\\\Revit.exe" sleep 300\n' "' [Jrn.CloseRevitMainFrame] 1" "$journal_folder" >"$W/wine/bin/wine"
 printf '#!/bin/sh\necho "$@" >>"%s/wineserver-calls"\n' "$W" >"$W/wine/bin/wineserver"
 chmod +x "$W/wine/bin/wine" "$W/wine/bin/wineserver"
 # A session of this prefix without gosvcfix.so (fake services.exe) is restarted although a Revit runs in

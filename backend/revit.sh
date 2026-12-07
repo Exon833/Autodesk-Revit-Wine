@@ -120,7 +120,7 @@ revit_pid=$!
 process_start() {
     local procstat rest
     local -a fields
-    IFS= read -r procstat <"/proc/$1/stat" 2>/dev/null || return 1
+    IFS= read -r procstat 2>/dev/null <"/proc/$1/stat" || return 1   # 2> first: it must silence the < of an exited PID
     rest=${procstat##*) }
     read -r -a fields <<<"$rest"
     printf '%s\n' "${fields[19]:-}"

@@ -4,7 +4,7 @@
 # ../wineserverfix/named-pipe-disconnect.patch,
 # ../wineserverfix/process-vm-thread-id.patch, token-restricted-sids.patch,
 # token-groups-and-privileges.patch, service-sid-lookup.patch, printed-text-shape.patch, present1-dirty-rects.patch,
-# child-window-drawing.patch), Samba's ntlm_auth and
+# child-window-drawing.patch, shell-url-parsing.patch), Samba's ntlm_auth and
 # gnutls (../sambabuild/build.sh, which runs ../cryptobuild/build.sh), installed and stripped into
 # OUTPUT_FOLDER. build-appimage.sh bundles it as wine/; install.sh copies it into
 # PREFIX/wine and runs everything with it, so the fixes no longer depend on the host's Wine.
@@ -37,7 +37,7 @@ project_patches=("$backend_folder/richeditfix/riched20-tom.patch" "$backend_fold
                  "$backend_folder/wineserverfix/process-vm-thread-id.patch" "$script_folder/token-restricted-sids.patch"
                  "$script_folder/token-groups-and-privileges.patch" "$script_folder/service-sid-lookup.patch"
                  "$script_folder/printed-text-shape.patch" "$script_folder/present1-dirty-rects.patch"
-                 "$script_folder/child-window-drawing.patch")
+                 "$script_folder/child-window-drawing.patch" "$script_folder/shell-url-parsing.patch")
 
 download_checked() {   # URL FILE SHA256
     [ -f "$2" ] && [ "$(sha256sum "$2" | cut -d' ' -f1)" = "$3" ] && return 0
@@ -87,7 +87,7 @@ find "$staging_install.runtime/lib/wine" -type f \( -name '*.dll' -o -name '*.ex
     -o -name '*.ocx' -o -name '*.cpl' -o -name '*.acm' -o -name '*.ax' \) -exec sh -c \
     'llvm-strip --strip-debug "$1" 2>/dev/null || x86_64-w64-mingw32-strip --strip-debug "$1"' _ {} \;
 # install.sh compares this stamp to decide whether the prefix's copy is current.
-echo "wine-staging $wine_version with riched20-tom, riched20-cell-top, named-pipe-disconnect, process-vm-thread-id, token-restricted-sids, token-groups-and-privileges, service-sid-lookup, printed-text-shape, present1-dirty-rects and child-window-drawing, built $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+echo "wine-staging $wine_version with riched20-tom, riched20-cell-top, named-pipe-disconnect, process-vm-thread-id, token-restricted-sids, token-groups-and-privileges, service-sid-lookup, printed-text-shape, present1-dirty-rects, child-window-drawing and shell-url-parsing, built $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     >"$staging_install.runtime/.revit-wine-build"
 # Samba's ntlm_auth for Windows logins (Steel Connections' LocalDB); adds a "samba" line to the stamp.
 "$backend_folder/sambabuild/build.sh" "$staging_install.runtime"

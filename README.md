@@ -1,6 +1,6 @@
 # Revit 2027 Wine Installer
 
-## As of 03.12.2026 I have 27 days of trial left so if you have a problem that you can recreate and send me, please open an issue ._.
+## As of 07.12.2026 I have 23 days of trial left so if you have a problem that you can recreate and send me, please open an issue ._.
 
 A GUI installer (C++, Xlib + Xft, own window decorations) that installs
 Autodesk Revit 2027 from Autodesk's web installer into a Wine prefix
